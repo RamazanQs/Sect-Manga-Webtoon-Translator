@@ -40,7 +40,7 @@ These pictures are examples from a machine-translated chapter.
 - Can also save the translated pages as a PDF.
 - Includes a small browser extension, Webtoon PDF Downloader, for saving webtoon images as a PDF.
 
-The small package does not include the large engine files. The first time you open the app, it downloads them. After that, the app works on its own. You do not need to install BallonsTranslator separately.
+The small package does not include the large engine files. The first time you open the app, it downloads them.
 
 ## Requirements
 
