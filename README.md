@@ -58,8 +58,6 @@ This Windows package does not run on macOS.
 3. On the first start, leave the window open while the engine packages and models download. This can take a while.
 4. The app opens. Later starts do not download the engine again. No separate translation program is required.
 
-The small package stays small because the engine runtime and models are downloaded on the first start. GitHub cannot store those runtime files in the normal repository, because several of them are larger than 100 MB. The source in this repository is the app, the browser extension, the fonts, and the modified engine code. The runnable Windows package is prepared separately and is not published until the repository owner says to publish it.
-
 ## Get the chapter as a PDF
 
 You can use any PDF you already have.
