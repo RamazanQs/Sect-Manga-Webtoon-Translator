@@ -56,7 +56,7 @@ Paket Windows ini tidak berjalan di macOS.
 2. Klik dua kali `Launch Webtoon Translator.bat`.
 3. Saat pertama dibuka, tunggu sampai mesin dan model selesai diunduh. Pembukaan berikutnya tidak mengunduh ulang. Program terjemahan lain tidak diperlukan.
 
-Paket kecil mengunduh mesin saat pertama dibuka, jadi berkasnya tetap kecil. GitHub tidak dapat menyimpan berkas lebih dari 100 MB di repositori biasa. Sumber di repositori ini adalah aplikasi, ekstensi, font, dan kode mesin yang sudah diubah. Paket Windows yang bisa dijalankan disiapkan terpisah dan tidak diterbitkan sampai pemilik repositori meminta penerbitan.
+Paket kecil mengunduh mesin saat pertama dibuka, jadi berkasnya tetap kecil. GitHub tidak dapat menyimpan berkas lebih dari 100 MB di repositori biasa. Sumber di repositori ini adalah aplikasi, ekstensi, font, dan kode mesin yang sudah diubah. Unduh paket Windows yang bisa dijalankan dari halaman [Releases](https://github.com/RamazanQs/Sect-Manga-Webtoon-Translator/releases).
 
 ## Menyimpan bab sebagai PDF
 

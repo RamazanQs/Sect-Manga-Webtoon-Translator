@@ -56,7 +56,7 @@ Este paquete de Windows no funciona en macOS.
 2. Haz doble clic en `Launch Webtoon Translator.bat`.
 3. En el primer inicio, espera a que se descarguen el motor y los modelos. Los inicios siguientes no vuelven a descargarlos. No hace falta otro programa de traducción.
 
-El paquete pequeño descarga el motor en el primer inicio, así que el archivo se mantiene pequeño. GitHub no puede guardar en el repositorio normal archivos de más de 100 MB. El código de este repositorio es la aplicación, la extensión, las fuentes y el código modificado del motor. El paquete ejecutable de Windows se prepara aparte y no se publica hasta que el dueño del repositorio diga que se publique.
+El paquete pequeño descarga el motor en el primer inicio, así que el archivo se mantiene pequeño. GitHub no puede guardar en el repositorio normal archivos de más de 100 MB. El código de este repositorio es la aplicación, la extensión, las fuentes y el código modificado del motor. Descarga el paquete ejecutable de Windows desde la página de [Releases](https://github.com/RamazanQs/Sect-Manga-Webtoon-Translator/releases).
 
 ## Guardar el capítulo como PDF
 

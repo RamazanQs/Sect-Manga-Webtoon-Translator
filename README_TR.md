@@ -58,7 +58,7 @@ Bu Windows paketi macOS'ta çalışmaz.
 3. İlk açılışta motor paketleri ve modeller inerken pencereyi kapatmayın. Bu işlem sürebilir.
 4. Uygulama açılır. Sonraki açılışlarda motor yeniden indirilmez. Ayrıca başka bir çeviri programı gerekmez.
 
-Küçük paket, motor çalışma dosyaları ve modeller ilk açılışta indirildiği için küçük kalır. GitHub, 100 MB'tan büyük dosyaları normal depoda tutamaz. Bu depodaki kaynak; uygulama, tarayıcı uzantısı, yazı tipleri ve değiştirilmiş motor kodudur. Çalışır Windows paketi ayrıca hazırlanır ve depo sahibi yayınla diyene kadar yayınlanmaz.
+Küçük paket, motor çalışma dosyaları ve modeller ilk açılışta indirildiği için küçük kalır. GitHub, 100 MB'tan büyük dosyaları normal depoda tutamaz. Bu depodaki kaynak; uygulama, tarayıcı uzantısı, yazı tipleri ve değiştirilmiş motor kodudur. Çalışır Windows paketini [Releases](https://github.com/RamazanQs/Sect-Manga-Webtoon-Translator/releases) sayfasından indirebilirsiniz.
 
 ## Bölümü PDF olarak alma
 

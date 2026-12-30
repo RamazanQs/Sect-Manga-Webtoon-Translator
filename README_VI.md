@@ -56,7 +56,7 @@ Gói Windows này không chạy trên macOS.
 2. Nhấp đúp `Launch Webtoon Translator.bat`.
 3. Lần mở đầu tiên, hãy đợi tải xong bộ máy và mô hình. Các lần sau không tải lại. Không cần chương trình dịch khác.
 
-Gói nhỏ tải bộ máy ở lần mở đầu, nên tệp vẫn nhỏ. GitHub không lưu tệp lớn hơn 100 MB trong kho thông thường. Mã nguồn trong kho này gồm ứng dụng, tiện ích, phông chữ và mã bộ máy đã sửa. Gói Windows chạy được được chuẩn bị riêng và chưa được đăng cho đến khi chủ kho yêu cầu đăng.
+Gói nhỏ tải bộ máy ở lần mở đầu, nên tệp vẫn nhỏ. GitHub không lưu tệp lớn hơn 100 MB trong kho thông thường. Mã nguồn trong kho này gồm ứng dụng, tiện ích, phông chữ và mã bộ máy đã sửa. Tải gói Windows chạy được từ trang [Releases](https://github.com/RamazanQs/Sect-Manga-Webtoon-Translator/releases).
 
 ## Lưu chương thành PDF
 

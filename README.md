@@ -58,6 +58,8 @@ This Windows package does not run on macOS.
 3. On the first start, leave the window open while the engine packages and models download. This can take a while.
 4. The app opens. Later starts do not download the engine again. No separate translation program is required.
 
+Download the Windows package from the [Releases](https://github.com/RamazanQs/Sect-Manga-Webtoon-Translator/releases) page.
+
 ## Get the chapter as a PDF
 
 You can use any PDF you already have.

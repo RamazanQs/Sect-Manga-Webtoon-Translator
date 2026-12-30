@@ -56,7 +56,7 @@
 2. 双击 `Launch Webtoon Translator.bat`。
 3. 第一次打开时，请等引擎组件和模型下载完成。以后打开不会再下载。不需要另装翻译程序。
 
-小包装在第一次启动时下载引擎，所以文件本身不大。GitHub 普通仓库不能存放超过 100 MB 的文件。本仓库中的源码包括应用、浏览器扩展、字体和修改过的引擎代码。可运行的 Windows 包会另行准备，在仓库所有者说“发布”之前不会发布。
+小包装在第一次启动时下载引擎，所以文件本身不大。GitHub 普通仓库不能存放超过 100 MB 的文件。本仓库中的源码包括应用、浏览器扩展、字体和修改过的引擎代码。可运行的 Windows 包可从 [Releases](https://github.com/RamazanQs/Sect-Manga-Webtoon-Translator/releases) 页面下载。
 
 ## 把章节保存为 PDF
 
