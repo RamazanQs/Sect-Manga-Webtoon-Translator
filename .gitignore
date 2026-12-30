@@ -1,0 +1,14 @@
+ayarlar.json
+GITHUB.txt
+onbellek/
+dist/
+build/
+__pycache__/
+*.pyc
+motor/ballontrans_pylibs_win/
+motor/data/models/
+motor/data/font_demo_cache.bin
+motor/.btrans_cache/
+motor/logs/
+motor/config/config.json
+yayin/

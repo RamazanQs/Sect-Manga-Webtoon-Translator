@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <title>Webtoon PDF Downloader</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" alt="">
+    <div>
+      <h1>Webtoon PDF Downloader</h1>
+      <p id="pageTitle">Sayfa hazırlanıyor...</p>
+    </div>
+  </header>
+
+  <section>
+    <h2>Sayfayı PDF yap</h2>
+    <label class="check"><input type="checkbox" id="background" checked> Arka planları yazdır</label>
+    <p class="hint">Webtoon görselleri bulunursa her PDF sayfası görselin kendi boyutunda kaydedilir.</p>
+    <button id="savePage">Bu sayfayı PDF kaydet</button>
+  </section>
+
+  <section>
+    <h2>Webtoon görselleri</h2>
+    <label class="check"><input type="checkbox" id="scrollLoad" checked> Sayfayı kaydırıp görselleri yükle</label>
+    <label>En küçük genişlik
+      <input type="number" id="minWidth" min="200" max="2000" value="400">
+    </label>
+    <button id="findImages" class="secondary">Görselleri bul</button>
+    <div id="imageList" class="list"></div>
+    <button id="saveImages" disabled>Seçilen görselleri PDF kaydet</button>
+  </section>
+
+  <p id="status"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

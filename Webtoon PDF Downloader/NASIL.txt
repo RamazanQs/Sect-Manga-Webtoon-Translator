@@ -1,0 +1,16 @@
+Webtoon PDF Downloader
+
+Chrome veya Edge'e eklemek için:
+1. chrome://extensions veya edge://extensions adresini açın.
+2. Geliştirici modunu açın.
+3. Eklenti zaten yüklüyse yenile düğmesine basın. Değilse Paketlenmemiş öğe yükle deyin.
+4. Bu klasörü seçin: Webtoon PDF Downloader
+
+Kullanım:
+- Görselleri bul: sayfadaki webtoon görsellerini küçük önizlemeyle listeler.
+- Seçilen görselleri PDF kaydet: seçilen görselleri, her sayfa görselin kendi boyutunda olacak şekilde PDF yapar.
+- Bu sayfayı PDF kaydet: sayfada webtoon görseli varsa aynı şekilde kaydeder.
+
+PDF, İndirilenler klasörüne sayfa başlığıyla kaydedilir.
+
+Bu uzantı zorunlu değildir. İsterseniz herhangi bir web to PDF, Save as PDF veya yazdırarak PDF kaydetme uzantısını kullanabilirsiniz. Kaydettiğiniz PDF'yi Webtoon Ceviri uygulamasında açmanız yeterlidir.

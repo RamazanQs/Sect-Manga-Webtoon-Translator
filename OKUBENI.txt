@@ -1,0 +1,77 @@
+Webtoon Çeviri
+==============
+
+Bu dosya uygulamayı Türkçe anlatır.
+İngilizce anlatım README.txt dosyasındadır.
+
+Bu nedir
+Bu, webtoon sayfalarını çevirmek ve yukarıdan aşağı okumak için basit bir Windows uygulamasıdır.
+Yapay zeka desteğiyle yapıldı. BallonsTranslator programından ilham alındı ve o projenin motor kodu kullanıldı.
+Yazar yazılımcı değildir. Uygulama, profesyonel bir çevirmenin yerini almak için değil, okuma ve çeviri sorununu çözmek için yapıldı.
+
+Gerekenler
+- Windows 10 veya Windows 11, 64-bit
+- Uygulamanın yanında motor klasörü bulunan küçük paket
+- İlk açılışta internet
+- Bir PDF, fotoğraflar veya webtoon sayfalarından oluşan bir klasör
+
+Windows paketi Mac'te çalışmaz.
+
+1. Bölümü PDF olarak kaydetme
+Elinizde PDF varsa onu kullanabilirsiniz.
+
+Bölüm tarayıcıda açıksa PDF'yi şu yollardan biriyle kaydedebilirsiniz:
+- Birlikte gelen Webtoon PDF Downloader uzantısını kullanın.
+- Herhangi bir web to PDF, Save as PDF veya yazdırarak PDF kaydetme uzantısını kullanın.
+
+Birlikte gelen uzantı zorunlu değildir. Bölümün herhangi bir PDF'si yeterlidir.
+
+Birlikte gelen uzantıyı kurma
+1. Chrome'da chrome://extensions, Edge'de edge://extensions adresini açın.
+2. Geliştirici modunu açın.
+3. Paketlenmemiş öğe yükle deyin.
+4. Webtoon PDF Downloader klasörünü seçin.
+5. Webtoon bölümünü tarayıcıda açın.
+6. Uzantı düğmesine tıklayın.
+7. Görselleri bul deyin. Küçük önizlemeleri kontrol edin.
+8. Seçilen görselleri PDF kaydet deyin.
+   Bu sayfayı PDF kaydet de çalışır. Webtoon görseli bulunursa her PDF sayfası görselin kendi boyutunda kalır.
+9. PDF, İndirilenler klasörüne sayfa başlığıyla kaydedilir.
+
+Başka bir uzantı kullanıyorsanız bölümü PDF olarak kaydedin ve o dosyayla devam edin.
+
+2. Uygulamayı açma
+1. Launch Webtoon Translator.bat, app, fonts ve motor aynı klasörde dursun.
+2. Launch Webtoon Translator.bat dosyasına çift tıklayın.
+3. İlk açılışta motor paketleri ve modeller inerken pencereyi kapatmayın.
+4. BallonsTranslator'ı ayrıca kurmanız gerekmez.
+
+3. Çevirme
+1. PDF seç deyin ve bölüm PDF'sini seçin.
+   Fotoğraf veya klasör de seçebilirsiniz.
+2. Sayfalar pencerede görünür.
+3. Sırayı değiştirmeniz gerekiyorsa sayfa numarasına tıklayın.
+4. İstemediğiniz sayfayı çöp kutusuyla silin.
+5. Bir sayfa seçip Önizleme'ye basın. Yalnızca o sayfa çevrilir.
+6. Önizleme uygunsa Çevir ve kaydet'e basın.
+7. İlerleme bitene kadar bekleyin. İlk çeviri daha uzun sürebilir.
+
+Yararlı ayarlar
+- Uygulama dili ve çeviri dili
+- Yazı tipi ve canlı örnek
+- İsteğe bağlı Yandex API anahtarı. Boş bırakırsanız anahtarsız Yandex çevirisi kullanılır.
+- ChatGPT veya Gemini, yalnızca kendi API anahtarınızı yazarsanız
+- İsteğe bağlı sözlük, her satıra bir kayıt: kaynak->çeviri
+
+4. Okuma
+1. Çıktı klasörünü açın.
+2. Bölümü yukarıdan aşağı okumak için oku.html dosyasını açın.
+3. Çeviri ile orijinal sayfa arasında geçmek için F tuşuna basın.
+4. PDF çıktısı açıksa çevrilmiş PDF aynı klasördedir.
+
+Bir sayfa hatalıysa Sayfaları düzenle ekranını açın, düzeltin ve o sayfayı kaydedin.
+
+Makine çevirisi hata yapabilir. Paylaşmadan önce önemli sayfaları kontrol edin.
+
+Lisans
+Bu proje GNU Genel Kamu Lisansı v3 ile lisanslıdır. LICENSE dosyasına bakın.

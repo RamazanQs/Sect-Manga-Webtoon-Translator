@@ -1,0 +1,11 @@
+Webtoon Çeviri
+
+Ayrıntılı Türkçe anlatım OKUBENI.txt dosyasındadır.
+İngilizce anlatım README.txt dosyasındadır.
+İngilizce GitHub sayfası README.md dosyasındadır.
+
+Kısa kullanım:
+1. Bölümü PDF olarak kaydedin. Webtoon PDF Downloader uzantısını veya herhangi bir web to PDF ya da Save as PDF uzantısını kullanabilirsiniz.
+2. Launch Webtoon Translator.bat dosyasını açın.
+3. PDF seçin. Önizleme seçili sayfayı çevirir. Çevir ve kaydet bütün sayfaları çevirir.
+4. Çıktı klasöründe oku.html dosyasını açın. F tuşu orijinal ile çeviri arasında geçiş yapar.
