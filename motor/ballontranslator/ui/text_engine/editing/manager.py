@@ -4,6 +4,7 @@ from typing import List, Optional, Sequence, Union, Tuple
 from uuid import uuid4
 import numpy as np
 import copy
+import cv2
 
 from qtpy.QtWidgets import QApplication, QWidget
 from qtpy.QtCore import QObject, QRectF, Qt, Signal, QPointF
@@ -989,6 +990,9 @@ class SceneTextManager(QObject):
                 max_enlarge_ratio = 3
             enlarge_ratio = min(max(bounding_rect[2] / bounding_rect[3], bounding_rect[3] / bounding_rect[2]) * 1.5, max_enlarge_ratio)
             mask, ballon_area, mask_xyxy, region_rect = extract_ballon_region(img, bounding_rect, enlarge_ratio=enlarge_ratio, cal_region_rect=True)
+            mask = _clip_layout_mask(mask, mask_xyxy, blkitem.blk.xyxy)
+            mask, mask_xyxy = _fallback_layout_mask(mask, mask_xyxy, blkitem.blk.xyxy, img.shape, blkitem.blk.translation)
+            mask = _clip_spike_mask(mask, mask_xyxy, img)
         else:
             mask_xyxy = [bounding_rect[0], bounding_rect[1], bounding_rect[0]+bounding_rect[2], bounding_rect[1]+bounding_rect[3]]
         
@@ -1042,7 +1046,9 @@ class SceneTextManager(QObject):
                 resize_ratio = max(resize_ratio, 0.32)
 
         if resize_ratio != 1:
-            new_font_size = blk_font.pointSizeF() * resize_ratio   
+            current_size = max(1.0, float(blk_font.pointSizeF()))
+            new_font_size = max(14.0, current_size * resize_ratio)
+            resize_ratio = new_font_size / current_size
             blk_font.setPointSizeF(new_font_size)
             wl_list = (np.array(wl_list, np.float64) * resize_ratio).astype(np.int32).tolist()
             line_height = int(line_height * resize_ratio)
@@ -1107,14 +1113,34 @@ class SceneTextManager(QObject):
             char_fmts = blkitem.get_char_fmts()        
         
         ffmt = QFontMetricsF(blk_font)
+        plain = (blkitem.blk.translation or text or "").replace("\n", " ").strip()
+        short_label = bool(plain) and len(plain) <= 22 and "\n" not in (blkitem.blk.translation or "")
+        if short_label:
+            new_text = plain
+            blkitem.blk.translation = plain
         maxw = max([ffmt.horizontalAdvance(t) for t in new_text.split('\n')])
-        blkitem.set_size(maxw * 1.5, xywh[3], set_layout_maxsize=True)
+        box_w = max(24.0, float(blkitem.blk.xyxy[2] - blkitem.blk.xyxy[0]))
+        box_h = max(18.0, float(blkitem.blk.xyxy[3] - blkitem.blk.xyxy[1]))
+        if short_label:
+            line_w = max(box_w, maxw + 28)
+            line_h = max(box_h, xywh[3], float(blkitem.font().pointSizeF()) * 1.8)
+            blkitem.set_size(line_w, line_h, set_layout_maxsize=True)
+            blkitem.setPlainTextAndKeepUndoStack("")
+            blkitem.set_size(line_w, line_h, set_layout_maxsize=True)
+        else:
+            blkitem.set_size(maxw * 1.5, xywh[3], set_layout_maxsize=True)
         blkitem.setPlainTextAndKeepUndoStack(new_text)
         if len(self.pairwidget_list) > blkitem.idx:
             self.pairwidget_list[blkitem.idx].e_trans.setPlainTextAndKeepUndoStack(new_text)
         if restore_charfmts:
             self.restore_charfmts(blkitem, text, new_text, char_fmts)
-        blkitem.squeezeBoundingRect()
+        if short_label:
+            laid = blkitem.absBoundingRect(qrect=True)
+            need_w = max(maxw + 28, laid.width() + 8)
+            need_h = max(float(blkitem.font().pointSizeF()) * 1.7, laid.height() + 6)
+            blkitem.set_size(need_w, need_h, set_layout_maxsize=True)
+        else:
+            blkitem.squeezeBoundingRect()
         return True
     
     def restore_charfmts(self, blkitem: TextBlkItem, text: str, new_text: str, char_fmts: List[QTextCharFormat]) -> None:
@@ -1425,6 +1451,106 @@ class SceneTextManager(QObject):
 
     def on_page_replace_all(self):
         self.canvas.push_undo_command(PageReplaceAllCommand(self.canvas.search_widget))
+
+def _fallback_layout_mask(mask: np.ndarray, mask_xyxy: List, xyxy, shape, translation: str = "") -> tuple:
+    if xyxy is None:
+        return mask, mask_xyxy
+    x1, y1, x2, y2 = [int(v) for v in xyxy]
+    box_w = max(1, x2 - x1)
+    box_h = max(1, y2 - y1)
+    span_w = 0
+    median_w = 0
+    if mask is not None and getattr(mask, "size", 0) and mask.ndim == 2:
+        cols = np.where(mask.max(axis=0) > 0)[0]
+        if len(cols):
+            span_w = int(cols[-1] - cols[0] + 1)
+        row_widths = []
+        for row in mask:
+            xs = np.where(row > 0)[0]
+            if len(xs):
+                row_widths.append(int(xs[-1] - xs[0] + 1))
+        if row_widths:
+            row_widths.sort()
+            median_w = row_widths[len(row_widths) // 2]
+    text = (translation or "").replace("\n", " ").strip()
+    short = len(text) <= 28
+    narrow_rows = median_w > 0 and median_w < box_w * 0.62
+    edge_cut = y1 <= 8 or y2 >= shape[0] - 8
+    if mask is not None and span_w >= box_w * 0.72 and box_h >= 28 and not short and not narrow_rows and box_h >= 100 and not edge_cut:
+        return mask, mask_xyxy
+    im_h, im_w = shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(im_w, x2), min(im_h, y2)
+    if x2 - x1 < 12 or y2 - y1 < 12:
+        return mask, mask_xyxy
+    rect = np.zeros((y2 - y1, x2 - x1), np.uint8)
+    rect[:, :] = 255
+    return rect, [x1, y1, x2, y2]
+
+
+def _clip_spike_mask(mask: np.ndarray, mask_xyxy: List, img: np.ndarray) -> np.ndarray:
+    if mask is None or img is None or mask.ndim != 2 or img.ndim < 2:
+        return mask
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if img.ndim == 3 else img
+    im_h, im_w = gray.shape[:2]
+    mx1, my1 = int(mask_xyxy[0]), int(mask_xyxy[1])
+    y1 = max(0, my1)
+    y2 = min(im_h, my1 + mask.shape[0])
+    x1 = max(0, mx1)
+    x2 = min(im_w, mx1 + mask.shape[1])
+    if y2 - y1 < 24 or x2 - x1 < 80:
+        return mask
+    band = gray[y1:y2, x1:x2]
+    if band.size == 0 or float((band > 200).mean()) < 0.35:
+        return mask
+    dark_cols = (band < 70).mean(axis=0)
+    if float((dark_cols > 0.18).mean()) < 0.08:
+        return mask
+    cy = min(im_h - 1, max(0, (y1 + y2) // 2))
+    cx = min(im_w - 1, max(0, (x1 + x2) // 2))
+    if gray[cy, cx] < 190:
+        return mask
+    left = cx
+    while left > 0 and gray[cy, left - 1] >= 190:
+        left -= 1
+    right = cx
+    while right < im_w - 1 and gray[cy, right + 1] >= 190:
+        right += 1
+    if right - left < 90 or (left <= 2 and right >= im_w - 3):
+        return mask
+    safe_left = left + 22
+    safe_right = right - 22
+    clipped = mask.copy()
+    for col in range(clipped.shape[1]):
+        abs_x = mx1 + col
+        if abs_x < safe_left or abs_x > safe_right:
+            clipped[:, col] = 0
+    if int((clipped > 0).sum()) < 40:
+        return mask
+    return clipped
+
+
+def _clip_layout_mask(mask: np.ndarray, mask_xyxy: List, xyxy) -> np.ndarray:
+    if mask is None or xyxy is None:
+        return mask
+    x1, y1, x2, y2 = [int(v) for v in xyxy]
+    pad = 8
+    mx1, my1 = int(mask_xyxy[0]), int(mask_xyxy[1])
+    lx1 = max(0, x1 - pad - mx1)
+    ly1 = max(0, y1 - pad - my1)
+    lx2 = min(mask.shape[1], x2 + pad - mx1)
+    ly2 = min(mask.shape[0], y2 + pad - my1)
+    if lx2 - lx1 < 12 or ly2 - ly1 < 12:
+        return mask
+    clipped = np.zeros_like(mask)
+    clipped[ly1:ly2, lx1:lx2] = 255
+    if mask.ndim == 2:
+        clipped[ly1:ly2, lx1:lx2] = np.where(mask[ly1:ly2, lx1:lx2] > 0, mask[ly1:ly2, lx1:lx2], 0)
+    kept = int((clipped > 0).sum())
+    if kept < 40:
+        return mask
+    return clipped
+
 
 def get_text_size(fm: QFontMetricsF, text: str) -> Tuple[int, int]:
     brt = fm.tightBoundingRect(text)

@@ -92,11 +92,12 @@ class OCRBase(BaseModule):
                     pcfg.ocr_sublist,
                     pcfg.module.ocr_text_postprocess,
                 )
-            from ballontranslator.utils.ocr_repair import repair_english_ocr
+            from ballontranslator.utils.ocr_repair import ensure_readable_colors, repair_english_ocr
             blk_list = repair_english_ocr(img, blk_list)
 
             if pcfg.module.ocr_font_detect:
                 self._detect_fonts(img, blk_list)
+            ensure_readable_colors(img, blk_list)
 
             return blk_list
         except (ModuleRunError, LLMUserActionRequiredError, LLMRequestStopped):

@@ -80,6 +80,8 @@ class ComicTextDetector(TextDetectorBase):
         _, mask, blk_list = self.model(img)
         blk_list = recover_missed_text_lines(mask, blk_list, img.shape[1], img.shape[0])
         blk_list = recover_edge_text_lines(img, mask, blk_list)
+        blk_list = _merge_stacked_blocks(blk_list)
+        _expand_edge_blocks(blk_list, img.shape[1], img.shape[0])
         
         fnt_rsz = self.get_param_value('font size multiplier')
         fnt_max = self.get_param_value('font size max')
@@ -170,26 +172,38 @@ def recover_edge_text_lines(img: np.ndarray, mask: np.ndarray, blocks: List[Text
     for x1, y1, x2, y2 in _find_edge_text_boxes(gray, text):
         height = y2 - y1
         touches_edge = y1 <= 2 or y2 >= im_h - 3
+        _paint_edge_ink(mask, text, max(0, x1 - 4), max(0, y1 - 3), min(im_w - 1, x2 + 4), min(im_h - 1, y2 + 3))
         if height < 16 and touches_edge:
-            _paint_mask(mask, x1, y1, x2, y2)
+            owner = _overlapping_block(blocks, x1, y1, x2, y2) or _nearest_stacked_block(blocks, x1, y1, x2, y2)
+            line = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+            if owner is not None:
+                if not _overlaps_existing_line(owner, x1, y1, x2, y2):
+                    owner.lines.append(line)
+                    examine_textblk(owner, im_w, im_h, sort=True)
+                    owner.adjust_bbox(with_bbox=True)
+            else:
+                block = TextBlock([x1, y1, x2, y2], [line], src_is_vertical=False)
+                block.vertical = False
+                examine_textblk(block, im_w, im_h, sort=True)
+                blocks.append(block)
             continue
         owner = _overlapping_block(blocks, x1, y1, x2, y2)
         if owner is not None:
             if _line_extends_block(owner, x1, y1, x2, y2) or _candidate_wider_than_line(owner, x1, y1, x2, y2):
                 _replace_partial_line(owner, x1, y1, x2, y2, im_w, im_h)
-                _paint_mask(mask, x1, y1, x2, y2)
             continue
         line = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
         block = TextBlock([x1, y1, x2, y2], [line], src_is_vertical=False)
         block.vertical = False
         examine_textblk(block, im_w, im_h, sort=True)
         blocks.append(block)
-        _paint_mask(mask, x1, y1, x2, y2)
     return blocks
 
 
 def _edge_text_mask(gray: np.ndarray) -> np.ndarray:
     dark = (gray < 120).astype(np.uint8) * 255
+    light = cv2.boxFilter((gray > 200).astype(np.float32), -1, (9, 9))
+    dark[light < 0.42] = 0
     horiz = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (36, 1)))
     vert = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 22)))
     return cv2.bitwise_and(dark, cv2.bitwise_not(cv2.bitwise_or(horiz, vert)))
@@ -266,9 +280,55 @@ def _looks_like_edge_text(gray: np.ndarray, text: np.ndarray, box: tuple[int, in
     return letters >= (2 if loose else 4)
 
 
+def _paint_edge_ink(mask: np.ndarray, text: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
+    if mask is None or text is None or not mask.size or not text.size:
+        return
+    y2 = min(mask.shape[0] - 1, y2, text.shape[0] - 1)
+    x2 = min(mask.shape[1] - 1, x2, text.shape[1] - 1)
+    if x2 < x1 or y2 < y1:
+        return
+    ink = cv2.dilate(text[y1:y2 + 1, x1:x2 + 1], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    mask[y1:y2 + 1, x1:x2 + 1] = np.maximum(mask[y1:y2 + 1, x1:x2 + 1], ink)
+
+
 def _paint_mask(mask: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
     if mask is not None and mask.size:
         cv2.rectangle(mask, (x1, y1), (x2, y2), 255, thickness=-1)
+
+
+def _paint_caption_mask(mask: np.ndarray, gray: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
+    if mask is None or not mask.size:
+        return
+    im_h, im_w = gray.shape[:2]
+    band = gray[max(0, y1):min(im_h, y2 + 1), :]
+    if band.size:
+        dark = np.where(band < 140)[1]
+        if dark.size:
+            x1 = min(x1, max(0, int(dark.min()) - 4))
+            x2 = max(x2, min(im_w - 1, int(dark.max()) + 4))
+    y1 = max(0, y1 - 6)
+    y2 = min(im_h - 1, y2 + 6)
+    if y1 <= 8:
+        y1 = 0
+    if y2 >= im_h - 9:
+        y2 = im_h - 1
+    _paint_mask(mask, x1, y1, x2, y2)
+
+
+def _expand_edge_blocks(blocks: List[TextBlock], im_w: int, im_h: int) -> None:
+    for blk in blocks:
+        x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+        if y1 > 28 and y2 < im_h - 28:
+            continue
+        if y1 <= 28:
+            y1 = min(12, max(0, im_h - 72))
+            y2 = min(im_h - 8, max(y2, y1 + 68))
+        if y2 >= im_h - 28:
+            y2 = max(8, im_h - 12)
+            y1 = max(8, min(y1, y2 - 68))
+        x1 = max(0, x1 - 8)
+        x2 = min(im_w - 1, x2 + 8)
+        blk.xyxy = [x1, y1, x2, y2]
 
 
 def _overlapping_block(blocks: List[TextBlock], x1: int, y1: int, x2: int, y2: int) -> TextBlock | None:
@@ -399,7 +459,13 @@ def _merge_stacked_blocks(blocks: List[TextBlock]) -> List[TextBlock]:
 def _stacked_blocks_match(first: TextBlock, second: TextBlock) -> bool:
     ax1, ay1, ax2, ay2 = [int(v) for v in first.xyxy]
     bx1, by1, bx2, by2 = [int(v) for v in second.xyxy]
-    if _overlap_ratio(ax1, ax2, bx1, bx2) < 0.5:
+    overlap = _overlap_ratio(ax1, ax2, bx1, bx2)
+    short_w = min(ax2 - ax1, bx2 - bx1)
+    wide_w = max(ax2 - ax1, bx2 - bx1)
+    short_center = (ax1 + ax2) / 2 if (ax2 - ax1) <= (bx2 - bx1) else (bx1 + bx2) / 2
+    wide_center = (bx1 + bx2) / 2 if (ax2 - ax1) <= (bx2 - bx1) else (ax1 + ax2) / 2
+    centered = short_w >= 18 and abs(short_center - wide_center) <= max(18, wide_w * 0.22)
+    if overlap < 0.5 and not (centered and overlap >= 0.85):
         return False
     gap = _vertical_gap(ay1, ay2, by1, by2)
     line_h = max(
@@ -409,7 +475,7 @@ def _stacked_blocks_match(first: TextBlock, second: TextBlock) -> bool:
             (by2 - by1) / max(1, len(second.lines)),
         ),
     )
-    if gap > max(16, int(line_h * 0.7)):
+    if gap > max(22, int(line_h * 0.95)):
         return False
-    width_ratio = max(ax2 - ax1, bx2 - bx1) / max(1, min(ax2 - ax1, bx2 - bx1))
-    return width_ratio <= 2.4
+    width_ratio = wide_w / max(1, short_w)
+    return width_ratio <= (6.0 if centered else 2.4)

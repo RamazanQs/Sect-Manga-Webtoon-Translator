@@ -1972,6 +1972,7 @@ class MainWindow(mainwindow_cls):
                 self.imsave_thread.wait_for_saves(None)
                 self.app.quit()
             else:
+                self._repair_finished_chapter()
                 self.run_next_dir()
 
     def postprocess_translations(self, blk_list: List[TextBlock]) -> None:
@@ -1988,6 +1989,9 @@ class MainWindow(mainwindow_cls):
             ffmt_list: List[FontFormat] = self.backup_blkstyles[page_index]
 
         self.postprocess_translations(blk_list)
+        self._restore_cleared_art(page_index, blk_list)
+        self._repair_caption_frames(page_index)
+        self._inset_edge_blocks(page_index, blk_list)
                 
         # override font format if necessary
         override_fnt_size = pcfg.let_fntsize_flag == 1
@@ -2092,6 +2096,12 @@ class MainWindow(mainwindow_cls):
         # Render-only fitting must not rewrite ordinary blocks with legacy wrapping.
         self.st_manager.auto_textlayout_legacy = not self._render_only
         try:
+            from ballontranslator.utils.ocr_repair import ensure_readable_colors
+            page_name = self.imgtrans_proj.idx2pagename(page_index)
+            original = self.imgtrans_proj.read_img(page_name) if page_name else None
+            if original is not None:
+                cleaned = self.imgtrans_proj.inpainted_array if self.imgtrans_proj.inpainted_array is not None else original
+                ensure_readable_colors(cleaned, blk_list, apply_stroke=True)
             if page_index != self.pageList.currentIndex().row():
                 self.pageList.setCurrentRow(page_index)
             else:
@@ -2107,6 +2117,8 @@ class MainWindow(mainwindow_cls):
                     if self.st_manager.auto_textlayout_flag and (blkitem.blk.det_model == 'koharu' or blkitem.blk.bubble_layout):
                         continue
                     blkitem.squeezeBoundingRect()
+            self._fit_rendered_text(page_index)
+            self._clean_page_sfx(page_index)
         finally:
             # Partial or stopped runs must not refit later manual page reloads.
             self.st_manager.auto_textlayout_flag = False
@@ -2566,6 +2578,669 @@ class MainWindow(mainwindow_cls):
                 LOGGER.warning(f'target directory {d} does not exist.')
         self.exec_dirs = valid_dirs
         self.run_next_dir()
+
+    def _restore_cleared_art(self, page_index: int, blk_list: List[TextBlock]) -> None:
+        name = self.imgtrans_proj.idx2pagename(page_index)
+        if not name or not blk_list:
+            return
+        original = self.imgtrans_proj.read_img(name)
+        inpainted = self.imgtrans_proj.load_inpainted_by_imgname(name)
+        if original is None or inpainted is None:
+            return
+        gray = original.mean(axis=2) if original.ndim == 3 else original
+        im_h, im_w = gray.shape[:2]
+        changed = False
+        for blk in blk_list:
+            if (blk.translation or "").strip():
+                continue
+            x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+            if (x2 - x1) * (y2 - y1) < 4200:
+                region = original[max(0, y1):min(im_h, y2), max(0, x1):min(im_w, x2)]
+                if region.size and float((gray[max(0, y1):min(im_h, y2), max(0, x1):min(im_w, x2)] > 185).mean()) >= 0.35:
+                    continue
+            pad = 28 if y1 <= 40 or y2 >= im_h - 40 else 8
+            x1, y1 = max(0, x1 - pad), max(0, y1 - pad)
+            x2, y2 = min(im_w, x2 + pad), min(im_h, y2 + pad)
+            region = original[y1:y2, x1:x2]
+            if region.size == 0:
+                continue
+            gray_region = gray[y1:y2, x1:x2]
+            white_caption = float((gray_region > 210).mean()) >= 0.55
+            colored = False
+            if region.ndim == 3:
+                spread = region.max(axis=2).astype("int16") - region.min(axis=2).astype("int16")
+                colored = float((spread > 28).mean()) > 0.01
+            if white_caption and not colored:
+                continue
+            inpainted[y1:y2, x1:x2] = original[y1:y2, x1:x2]
+            changed = True
+        if changed:
+            self.imgtrans_proj.save_inpainted(name, inpainted)
+
+    def _clean_page_sfx(self, page_index: int) -> None:
+        name = self.imgtrans_proj.idx2pagename(page_index)
+        if not name:
+            return
+        original = self.imgtrans_proj.read_img(name)
+        inpainted = self.imgtrans_proj.load_inpainted_by_imgname(name)
+        if original is None or inpainted is None:
+            return
+        from ballontranslator.ui.module_manager import _rebuild_sfx_background, _erase_sfx_remnants, _restore_bubble_outlines
+        blocks = self.imgtrans_proj.get_blklist_byidx(page_index)
+        cleaned = _rebuild_sfx_background(original, inpainted, blocks)
+        cleaned = _erase_sfx_remnants(original, cleaned, blocks)
+        cleaned = _restore_bubble_outlines(original, cleaned, blocks)
+        self.imgtrans_proj.save_inpainted(name, cleaned)
+        self.imgtrans_proj.inpainted_array = cleaned
+
+    def _repair_caption_frames(self, page_index: int) -> None:
+        name = self.imgtrans_proj.idx2pagename(page_index)
+        if not name:
+            return
+        original = self.imgtrans_proj.read_img(name)
+        inpainted = self.imgtrans_proj.load_inpainted_by_imgname(name)
+        if original is None or inpainted is None:
+            return
+        from ballontranslator.ui.module_manager import _repair_caption_frames, _restore_bubble_outlines
+        from ballontranslator.ui.module_manager import _erase_sfx_remnants, _erase_bubble_remnants, _erase_edge_caption_ink, _erase_empty_letter_marks
+        blocks = self.imgtrans_proj.get_blklist_byidx(page_index)
+        repaired = _repair_caption_frames(original, inpainted)
+        repaired = _erase_edge_caption_ink(original, repaired, blocks)
+        repaired = _restore_bubble_outlines(original, repaired, blocks)
+        from ballontranslator.ui.module_manager import _rebuild_sfx_background
+        repaired = _rebuild_sfx_background(original, repaired, blocks)
+        repaired = _erase_sfx_remnants(original, repaired, blocks)
+        repaired = _erase_empty_letter_marks(original, repaired, blocks)
+        repaired = _erase_bubble_remnants(original, repaired, blocks)
+        repaired = _restore_bubble_outlines(original, repaired, blocks)
+        if repaired is not inpainted:
+            self.imgtrans_proj.save_inpainted(name, repaired)
+            self.imgtrans_proj.inpainted_array = repaired
+
+    def _page_gray(self, img):
+        import cv2
+        import numpy as np
+        if img is None:
+            return None
+        if img.ndim == 3:
+            return cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        return img
+
+    def _white_container(self, gray, xyxy):
+        import numpy as np
+        if gray is None:
+            return None
+        im_h, im_w = gray.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in xyxy]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(im_w - 1, x2), min(im_h - 1, y2)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        region = gray[y1:y2 + 1, x1:x2 + 1]
+        if region.size == 0 or float((region > 200).mean()) < 0.40:
+            return None
+        cx = min(im_w - 1, max(0, (x1 + x2) // 2))
+        cy = min(im_h - 1, max(0, (y1 + y2) // 2))
+        if gray[cy, cx] < 190:
+            found = None
+            for yy in range(y1, y2 + 1, 2):
+                for xx in range(x1, x2 + 1, 2):
+                    if gray[yy, xx] >= 200:
+                        found = (xx, yy)
+                        break
+                if found:
+                    break
+            if found is None:
+                return None
+            cx, cy = found
+
+        def span(y):
+            if gray[y, cx] < 190:
+                return None
+            left = cx
+            while left > 0 and gray[y, left - 1] >= 190:
+                left -= 1
+            right = cx
+            while right < im_w - 1 and gray[y, right + 1] >= 190:
+                right += 1
+            left_bound = left == 0 or gray[y, max(0, left - 1)] < 170
+            right_bound = right == im_w - 1 or gray[y, min(im_w - 1, right + 1)] < 170
+            if not left_bound or not right_bound:
+                return None
+            if right - left < 24:
+                return None
+            return left, right
+
+        rows = []
+        y = cy
+        while y >= 0:
+            found = span(y)
+            if found is None:
+                break
+            rows.append((y, found[0], found[1]))
+            y -= 1
+        y = cy + 1
+        while y < im_h:
+            found = span(y)
+            if found is None:
+                break
+            rows.append((y, found[0], found[1]))
+            y += 1
+        if len(rows) < 8:
+            return None
+        bx1 = min(item[1] for item in rows)
+        bx2 = max(item[2] for item in rows)
+        by1 = min(item[0] for item in rows)
+        by2 = max(item[0] for item in rows)
+        if (bx2 - bx1) * (by2 - by1) > im_w * im_h * 0.42:
+            return None
+        widths = sorted(item[2] - item[1] for item in rows)
+        inner = widths[max(0, len(widths) // 4)]
+        if inner < 28:
+            return None
+        return bx1, by1, bx2, by2, inner
+
+    def _left_border(self, gray, xyxy):
+        if gray is None:
+            return None
+        im_h, im_w = gray.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in xyxy]
+        cy = min(im_h - 1, max(0, (y1 + y2) // 2))
+        start = max(0, x1 - 8)
+        end = min(im_w - 1, x1 + 36)
+        dark = [x for x in range(start, end + 1) if gray[cy, x] < 140]
+        if len(dark) < 2:
+            return None
+        return dark[0]
+
+    def _spike_safe_span(self, gray, xyxy):
+        if gray is None:
+            return None
+        im_h, im_w = gray.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in xyxy]
+        top = max(0, y1 + max(0, (y2 - y1) // 5))
+        bottom = min(im_h - 1, y2 - max(0, (y2 - y1) // 5))
+        if bottom <= top:
+            return None
+        lefts = []
+        rights = []
+        cx = min(im_w - 1, max(0, (x1 + x2) // 2))
+        for y in range(top, bottom + 1, 3):
+            if gray[y, cx] < 190:
+                continue
+            left = cx
+            while left > 0 and gray[y, left - 1] >= 190:
+                left -= 1
+            right = cx
+            while right < im_w - 1 and gray[y, right + 1] >= 190:
+                right += 1
+            if right - left >= 70:
+                lefts.append(left)
+                rights.append(right)
+        if len(lefts) < 4:
+            return None
+        lefts.sort()
+        rights.sort()
+        left = lefts[max(0, len(lefts) // 5)]
+        right = rights[min(len(rights) - 1, (len(rights) * 4) // 5)]
+        if right - left < 80 or (left <= 2 and right >= im_w - 3):
+            return None
+        return left, right, right - left
+
+    def _spike_span(self, gray, xyxy):
+        if gray is None:
+            return None
+        im_h, im_w = gray.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in xyxy]
+        cy = min(im_h - 1, max(0, (y1 + y2) // 2))
+        cx = min(im_w - 1, max(0, (x1 + x2) // 2))
+        if gray[cy, cx] < 190:
+            return None
+        left = cx
+        while left > 0 and gray[cy, left - 1] >= 190:
+            left -= 1
+        right = cx
+        while right < im_w - 1 and gray[cy, right + 1] >= 190:
+            right += 1
+        if right - left < 40:
+            return None
+        if left <= 1 and right >= im_w - 2:
+            return None
+        top = cy
+        while top > 0 and gray[top - 1, cx] >= 190:
+            top -= 1
+        bottom = cy
+        while bottom < im_h - 1 and gray[bottom + 1, cx] >= 190:
+            bottom += 1
+        return left, top, right, bottom, right - left
+
+    def _set_block_rect(self, blk: TextBlock, x1: int, y1: int, x2: int, y2: int) -> None:
+        x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+        if x2 - x1 < 12 or y2 - y1 < 12:
+            return
+        blk.lines = [[[x1, y1], [x2, y1], [x2, y2], [x1, y2]]]
+        blk.xyxy = [x1, y1, x2, y2]
+        blk._bounding_rect = None
+
+    def _inset_edge_blocks(self, page_index: int, blk_list: List[TextBlock]) -> None:
+        name = self.imgtrans_proj.idx2pagename(page_index)
+        img = self.imgtrans_proj.load_inpainted_by_imgname(name) if name else None
+        if img is None and name:
+            img = self.imgtrans_proj.read_img(name)
+        if img is None or not blk_list:
+            return
+        gray = self._page_gray(img)
+        im_h, im_w = gray.shape[:2]
+        original = self.imgtrans_proj.read_img(name) if name else None
+        if original is not None:
+            from ballontranslator.ui.module_manager import _tighten_sfx_blocks
+            _tighten_sfx_blocks(original, blk_list)
+        margin = 14
+        centers = []
+        for other in blk_list:
+            ox1, oy1, ox2, oy2 = [int(v) for v in other.xyxy]
+            centers.append(((ox1 + ox2) // 2, (oy1 + oy2) // 2, other))
+        for blk in blk_list:
+            if not (blk.translation or "").strip():
+                continue
+            x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+            region = gray[max(0, y1):min(im_h, y2), max(0, x1):min(im_w, x2)]
+            white_text = region.size > 0 and float((region > 200).mean()) >= 0.45
+            source = blk.get_text() if hasattr(blk, "get_text") else ""
+            from ballontranslator.utils.translation_polish import _SFX
+            letters = "".join(ch for ch in str(source or "") if ch.isalpha()).upper()
+            sfx_like = getattr(blk, "label", "") == "recovered-sfx" or letters in _SFX
+            box = self._white_container(gray, blk.xyxy) if white_text and not sfx_like else None
+            if box is None and white_text and not sfx_like:
+                box = self._spike_span(gray, blk.xyxy)
+            if box is not None:
+                bx1, by1, bx2, by2, inner = box
+                stolen = False
+                for cx, cy, other in centers:
+                    if other is blk:
+                        continue
+                    if bx1 <= cx <= bx2 and by1 <= cy <= by2:
+                        stolen = True
+                        break
+                close = bx1 >= x1 - 80 and by1 >= y1 - 80 and bx2 <= x2 + 80 and by2 <= y2 + 80
+                inside = bx1 <= x1 + 8 and by1 <= y1 + 8 and bx2 >= x2 - 8 and by2 >= y2 - 8
+                if not stolen and (close or inside) and (bx2 - bx1) >= 36 and (by2 - by1) >= 24:
+                    pad_x = 18 if (bx2 - bx1) > 180 else 12
+                    x1 = max(margin, bx1 + pad_x)
+                    y1 = max(10, by1 + 8)
+                    x2 = min(im_w - margin, bx2 - pad_x)
+                    y2 = min(im_h - 14, by2 - 8)
+                    cut_edge = by1 <= 2 or by2 >= im_h - 3 or y1 <= 8 or y2 >= im_h - 10
+                    if not cut_edge and inner >= 64 and inner < (bx2 - bx1) * 0.70:
+                        mid = (x1 + x2) // 2
+                        half = max(32, inner // 2 - 10)
+                        x1 = max(margin, mid - half)
+                        x2 = min(im_w - margin, mid + half)
+                    if (by2 >= im_h - 3 or y2 >= im_h - 12) and y2 - y1 < 92:
+                        y1 = max(10, min(y1, y2 - 92), by1 + 8)
+                    spike = self._spike_safe_span(gray, [x1, y1, x2, y2])
+                    if spike is not None and spike[2] >= 90:
+                        x1 = max(x1, spike[0] + 24)
+                        x2 = min(x2, spike[1] - 24)
+                    border = self._left_border(gray, [x1, y1, x2, y2])
+                    if border is not None and x1 < border + 16:
+                        x1 = min(x2 - 40, border + 16)
+            elif white_text:
+                spike = self._spike_safe_span(gray, [x1, y1, x2, y2])
+                if spike is not None and spike[2] >= 90 and (x1 < spike[0] + 12 or x2 > spike[1] - 12):
+                    x1 = max(margin, spike[0] + 24)
+                    x2 = min(im_w - margin, spike[1] - 24)
+            if sfx_like:
+                if y1 < 28:
+                    shift = 28 - y1
+                    y1 += shift
+                    y2 = min(im_h - 8, y2 + shift)
+                if x2 - x1 < 90:
+                    mid = (x1 + x2) // 2
+                    x1 = max(margin, mid - 50)
+                    x2 = min(im_w - margin, mid + 50)
+            elif (not sfx_like) and ((x2 - x1) < 170 or (y1 <= 16 and y2 - y1 < 88) or (y2 >= im_h - 24 and y2 - y1 < 96) or len((blk.translation or "").strip()) <= 16):
+                needed = max(160, min(280, 18 * max(5, len((blk.translation or "").strip()))))
+                if x2 - x1 < needed:
+                    mid = (x1 + x2) // 2
+                    half = needed // 2
+                    x1 = max(margin, mid - half)
+                    x2 = min(im_w - margin, mid + half)
+                if y1 <= 16 and y2 - y1 < 92:
+                    y2 = min(im_h - 12, max(y2, y1 + 92))
+                elif y2 >= im_h - 24 and y2 - y1 < 100:
+                    y1 = max(10, min(y1, y2 - 100))
+                    y2 = min(im_h - 14, max(y2, y1 + 88))
+                elif y2 - y1 < 64:
+                    y1 = max(10, y1 - 12)
+                    y2 = min(im_h - 10, y1 + 72)
+            if not sfx_like:
+                spike = self._spike_safe_span(gray, [x1, y1, x2, y2])
+                if spike is not None and spike[2] >= 90 and (x1 < spike[0] + 16 or x2 > spike[1] - 16 or (x2 - x1) > spike[2] - 20):
+                    x1 = max(margin, spike[0] + 24)
+                    x2 = min(im_w - margin, spike[1] - 24)
+            if y2 >= im_h - 36 and len((blk.translation or "").strip()) >= 8:
+                y2 = min(y2, im_h - 18)
+                y1 = max(10, min(y1, y2 - 96))
+            if y2 >= im_h - 80 and (y2 - y1) < 104 and white_text:
+                y1 = max(10, y2 - 104)
+            if x1 < margin:
+                x1 = margin
+            if x2 > im_w - margin:
+                x2 = im_w - margin
+            if y1 < 10:
+                y1 = 10
+                y2 = min(im_h - 12, max(y2, y1 + 36))
+            if y2 > im_h - 12:
+                y2 = im_h - 12
+                if y2 - y1 < 40:
+                    y1 = max(10, y2 - 40)
+            if x2 - x1 >= 16 and y2 - y1 >= 16:
+                self._set_block_rect(blk, x1, y1, x2, y2)
+
+    def _fit_rendered_text(self, page_index: int) -> None:
+        name = self.imgtrans_proj.idx2pagename(page_index)
+        img = self.imgtrans_proj.load_inpainted_by_imgname(name) if name else None
+        if img is None and name:
+            img = self.imgtrans_proj.read_img(name)
+        if img is None:
+            return
+        gray = self._page_gray(img)
+        im_h, im_w = gray.shape[:2]
+        margin = 16
+        for item in self.st_manager.textblk_item_list:
+            if not item.toPlainText().strip():
+                continue
+            x1, y1, x2, y2 = [int(v) for v in item.blk.xyxy]
+            limit = (
+                max(margin, x1),
+                max(8, y1),
+                min(im_w - margin, x2),
+                min(im_h - 10, y2),
+            )
+            if limit[2] - limit[0] < 24 or limit[3] - limit[1] < 18:
+                limit = (margin, 8, im_w - margin, im_h - 10)
+            plain = item.toPlainText().replace("\n", " ").strip()
+            if plain and "\n" not in (item.blk.translation or "") and len(plain) <= 22:
+                box_w = max(24.0, float(limit[2] - limit[0]))
+                box_h = max(18.0, float(limit[3] - limit[1]))
+                item.set_size(box_w, box_h, set_layout_maxsize=True)
+                item.setPlainText(plain)
+                item.blk.translation = plain
+                item.set_size(box_w, box_h, set_layout_maxsize=True)
+                if item.absBoundingRect(qrect=True).height() > float(item.blk.font_size or 24) * 1.7:
+                    item.set_size(box_w, box_h, set_layout_maxsize=True)
+                    item.setPlainText("")
+                    item.setPlainText(plain)
+            start_size = float(item.blk.font_size or 24)
+            if plain and len(plain) <= 18 and "\n" not in (item.blk.translation or ""):
+                for _ in range(8):
+                    rect = item.absBoundingRect(qrect=True)
+                    size_now = float(item.blk.font_size or start_size)
+                    wrapped = rect.height() > size_now * 1.7
+                    too_wide = rect.width() > max(24, limit[2] - limit[0]) + 1
+                    if not wrapped and not too_wide:
+                        break
+                    size = max(14.0, size_now * 0.9)
+                    if size >= size_now - 0.2:
+                        break
+                    item.setFontSize(size, clip_size=False)
+                    item.blk.font_size = size
+            floor = max(18.0, start_size * 0.82) if (limit[2] - limit[0]) >= 140 else max(16.0, start_size * 0.78)
+            for _ in range(12):
+                rect = item.absBoundingRect(qrect=True)
+                too_wide = rect.width() > max(24, limit[2] - limit[0]) + 1
+                too_tall = rect.height() > max(20, limit[3] - limit[1]) + 1
+                page_overflow = rect.left() < 6 or rect.top() < 4 or rect.right() > im_w - 6 or rect.bottom() > im_h - 6
+                if not too_wide and not too_tall and not page_overflow:
+                    break
+                minimum = 15.0 if page_overflow else floor
+                size = max(minimum, float(item.blk.font_size or start_size) * 0.92)
+                if size >= float(item.blk.font_size or start_size) - 0.2:
+                    break
+                item.setFontSize(size, clip_size=False)
+                item.blk.font_size = size
+            rect = item.absBoundingRect(qrect=True)
+            room_w = max(24, limit[2] - limit[0])
+            room_h = max(20, limit[3] - limit[1])
+            short_caption = len(item.toPlainText().replace("\n", " ").strip()) <= 22 and room_h >= 36 and room_w >= 90
+            if (float(item.blk.font_size or 0) < 22 or short_caption) and rect.width() < room_w * 0.92 and rect.height() < room_h * 0.86 and room_w >= 90 and room_h >= 36:
+                for _ in range(8):
+                    grown = min(30.0 if short_caption else 22.0, float(item.blk.font_size or start_size) * 1.14)
+                    if grown <= float(item.blk.font_size or start_size) + 0.2:
+                        break
+                    item.setFontSize(grown, clip_size=False)
+                    item.blk.font_size = grown
+                    rect = item.absBoundingRect(qrect=True)
+                    if rect.width() > room_w or rect.height() > room_h:
+                        item.setFontSize(max(16.0, grown / 1.12), clip_size=False)
+                        item.blk.font_size = max(16.0, grown / 1.12)
+                        break
+            rect = item.absBoundingRect(qrect=True)
+            dx = dy = 0.0
+            if rect.left() < limit[0]:
+                dx = limit[0] - rect.left()
+            elif rect.right() > limit[2]:
+                dx = limit[2] - rect.right()
+            if rect.left() + dx < limit[0]:
+                dx = limit[0] - rect.left()
+            if rect.top() < limit[1]:
+                dy = limit[1] - rect.top()
+            elif rect.bottom() > limit[3]:
+                dy = limit[3] - rect.bottom()
+            if rect.top() + dy < 8:
+                dy = 8 - rect.top()
+            if abs(dx) >= 1 or abs(dy) >= 1:
+                item.moveBy(dx, dy)
+            container = self._white_container(gray, item.blk.xyxy)
+            if container is not None:
+                cx1, cy1, cx2, cy2, _inner = container
+                for _ in range(8):
+                    rect = item.absBoundingRect(qrect=True)
+                    overflow = rect.left() < cx1 + 8 or rect.right() > cx2 - 8 or rect.top() < max(6, cy1 + 4) or rect.bottom() > min(im_h - 8, cy2 - 4)
+                    if not overflow:
+                        break
+                    size = max(16.0, float(item.blk.font_size or start_size) * 0.92)
+                    if size >= float(item.blk.font_size or start_size) - 0.2:
+                        break
+                    item.setFontSize(size, clip_size=False)
+                    item.blk.font_size = size
+                rect = item.absBoundingRect(qrect=True)
+                dx = dy = 0.0
+                if rect.left() < cx1 + 8:
+                    dx = cx1 + 8 - rect.left()
+                elif rect.right() > cx2 - 8:
+                    dx = cx2 - 8 - rect.right()
+                if rect.top() < max(8, cy1 + 4):
+                    dy = max(8, cy1 + 4) - rect.top()
+                elif rect.bottom() > min(im_h - 8, cy2 - 4):
+                    dy = min(im_h - 8, cy2 - 4) - rect.bottom()
+                if abs(dx) >= 1 or abs(dy) >= 1:
+                    item.moveBy(dx, dy)
+            rect = item.absBoundingRect(qrect=True)
+            if rect.bottom() > im_h - 14:
+                item.moveBy(0, (im_h - 14) - rect.bottom())
+            border = self._left_border(gray, item.blk.xyxy)
+            rect = item.absBoundingRect(qrect=True)
+            if border is not None and rect.left() < border + 12:
+                item.moveBy((border + 12) - rect.left(), 0)
+            spike = self._spike_safe_span(gray, item.blk.xyxy)
+            if spike is not None and spike[2] >= 90:
+                for _ in range(8):
+                    rect = item.absBoundingRect(qrect=True)
+                    if rect.left() >= spike[0] + 18 and rect.right() <= spike[1] - 18:
+                        break
+                    size = max(16.0, float(item.blk.font_size or start_size) * 0.92)
+                    if size >= float(item.blk.font_size or start_size) - 0.2:
+                        break
+                    item.setFontSize(size, clip_size=False)
+                    item.blk.font_size = size
+                rect = item.absBoundingRect(qrect=True)
+                dx = 0.0
+                if rect.left() < spike[0] + 18:
+                    dx = spike[0] + 18 - rect.left()
+                elif rect.right() > spike[1] - 18:
+                    dx = spike[1] - 18 - rect.right()
+                if abs(dx) >= 1:
+                    item.moveBy(dx, 0)
+            rect = item.absBoundingRect(qrect=True)
+            if plain and len(plain) <= 18:
+                target_cx = (limit[0] + limit[2]) / 2
+                item.moveBy(target_cx - (rect.left() + rect.right()) / 2, 0)
+                rect = item.absBoundingRect(qrect=True)
+            cover_bottom = None
+            for other in self.st_manager.textblk_item_list:
+                if other is item or not other.toPlainText().strip():
+                    continue
+                other_rect = other.absBoundingRect(qrect=True)
+                overlap_w = min(rect.right(), other_rect.right()) - max(rect.left(), other_rect.left())
+                if overlap_w < 24:
+                    continue
+                if other_rect.top() < rect.top() + 8 and other_rect.bottom() > rect.top() + 6 and other_rect.bottom() < rect.bottom():
+                    cover_bottom = other_rect.bottom() if cover_bottom is None else max(cover_bottom, other_rect.bottom())
+            if cover_bottom is not None and rect.top() < cover_bottom + 8:
+                item.moveBy(0, (cover_bottom + 8) - rect.top())
+                rect = item.absBoundingRect(qrect=True)
+            if rect.bottom() > im_h - 16:
+                item.moveBy(0, (im_h - 16) - rect.bottom())
+            if rect.top() < 8:
+                item.moveBy(0, 8 - rect.top())
+            self._reflow_fitted_text(item, gray, limit, im_w, im_h)
+        self._separate_overlapping_text(im_w, im_h)
+
+    def _reflow_fitted_text(self, item, gray, limit, im_w: int, im_h: int) -> None:
+        plain = (item.blk.translation or item.toPlainText() or "").replace("\n", " ").strip()
+        if not plain:
+            return
+        x1, y1, x2, y2 = [int(v) for v in item.blk.xyxy]
+        pad = 10
+        box = (
+            max(8, x1 + pad),
+            max(6, y1 + 6),
+            min(im_w - 8, x2 - pad),
+            min(im_h - 8, y2 - 6),
+        )
+        if box[2] - box[0] < 28 or box[3] - box[1] < 16:
+            box = (max(8, x1), max(6, y1), min(im_w - 8, x2), min(im_h - 8, y2))
+        container = self._white_container(gray, item.blk.xyxy)
+        if container is not None:
+            cx1, cy1, cx2, cy2, inner = container
+            if cx1 <= x1 + 24 and cy1 <= y1 + 24 and cx2 >= x2 - 24 and cy2 >= y2 - 24 and (cx2 - cx1) < (x2 - x1) + 180:
+                box = (
+                    max(box[0], cx1 + 12),
+                    max(box[1], cy1 + 8),
+                    min(box[2], cx2 - 12),
+                    min(box[3], cy2 - 8),
+                )
+        box_w = max(28.0, float(box[2] - box[0]))
+        box_h = max(16.0, float(box[3] - box[1]))
+        size = min(28.0, max(16.0, float(item.blk.font_size or 22)))
+        if box_h < 42:
+            size = min(size, max(14.0, box_h * 0.62))
+        prefer_one_line = len(plain) <= 24 and box_h >= 28
+        item.setFontSize(size, clip_size=False)
+        item.blk.font_size = size
+        width = box_w
+        height = box_h
+        item.set_size(width, max(height, size * 1.7), set_layout_maxsize=True)
+        item.setPlainText("")
+        item.set_size(width, max(height, size * 1.7), set_layout_maxsize=True)
+        item.setPlainText(plain)
+        item.blk.translation = plain
+        for _ in range(10):
+            rect = item.absBoundingRect(qrect=True)
+            one_line = rect.height() <= size * 1.75
+            fits = rect.width() <= box_w + 1 and rect.height() <= box_h + 1
+            if fits and (one_line or not prefer_one_line or size <= 16.5):
+                break
+            if prefer_one_line and not one_line and size > 16.5:
+                size = max(16.0, size * 0.92)
+                item.setFontSize(size, clip_size=False)
+                item.blk.font_size = size
+                item.set_size(width, max(height, size * 1.7), set_layout_maxsize=True)
+                item.setPlainText("")
+                item.setPlainText(plain)
+                continue
+            if not fits and size > 14.0:
+                size = max(14.0, size * 0.92)
+                item.setFontSize(size, clip_size=False)
+                item.blk.font_size = size
+                item.set_size(width, max(height, size * 1.7), set_layout_maxsize=True)
+                item.setPlainText("")
+                item.setPlainText(plain)
+                continue
+            break
+        rect = item.absBoundingRect(qrect=True)
+        item.set_size(max(rect.width() + 8, 24), max(rect.height() + 4, size * 1.35), set_layout_maxsize=True)
+        item.setPlainText("")
+        item.setPlainText(plain)
+        rect = item.absBoundingRect(qrect=True)
+        dx = ((box[0] + box[2]) / 2) - ((rect.left() + rect.right()) / 2)
+        dy = ((box[1] + box[3]) / 2) - ((rect.top() + rect.bottom()) / 2)
+        if rect.left() + dx < box[0]:
+            dx = box[0] - rect.left()
+        if rect.right() + dx > box[2]:
+            dx = box[2] - rect.right()
+        if rect.top() + dy < box[1]:
+            dy = box[1] - rect.top()
+        if rect.bottom() + dy > box[3]:
+            dy = box[3] - rect.bottom()
+        if abs(dx) >= 1 or abs(dy) >= 1:
+            item.moveBy(dx, dy)
+
+    def _separate_overlapping_text(self, im_w: int, im_h: int) -> None:
+        items = [item for item in self.st_manager.textblk_item_list if item.toPlainText().strip()]
+        for _ in range(4):
+            moved = False
+            for index, item in enumerate(items):
+                rect = item.absBoundingRect(qrect=True)
+                x1, y1, x2, y2 = [int(v) for v in item.blk.xyxy]
+                for other in items[index + 1:]:
+                    other_rect = other.absBoundingRect(qrect=True)
+                    overlap_w = min(rect.right(), other_rect.right()) - max(rect.left(), other_rect.left())
+                    overlap_h = min(rect.bottom(), other_rect.bottom()) - max(rect.top(), other_rect.top())
+                    if overlap_w < 8 or overlap_h < 6:
+                        continue
+                    if rect.top() <= other_rect.top():
+                        item.moveBy(0, min(0, y2 - 4 - rect.bottom()))
+                        other.moveBy(0, max(0, int(other.blk.xyxy[1]) + 4 - other_rect.top()))
+                    else:
+                        other.moveBy(0, min(0, int(other.blk.xyxy[3]) - 4 - other_rect.bottom()))
+                        item.moveBy(0, max(0, y1 + 4 - rect.top()))
+                    moved = True
+                    rect = item.absBoundingRect(qrect=True)
+                if rect.left() < 6:
+                    item.moveBy(6 - rect.left(), 0)
+                if rect.right() > im_w - 6:
+                    item.moveBy((im_w - 6) - rect.right(), 0)
+                if rect.top() < 4:
+                    item.moveBy(0, 4 - rect.top())
+                if rect.bottom() > im_h - 6:
+                    item.moveBy(0, (im_h - 6) - rect.bottom())
+            if not moved:
+                break
+
+    def _repair_finished_chapter(self) -> None:
+        if self.imgtrans_proj is None or self.imgtrans_proj.num_pages < 2:
+            return
+        source = str(getattr(pcfg.module, "translate_source", "") or "")
+        if source.lower() not in {"english", "en", "ingilizce"}:
+            return
+        if not pcfg.module.enable_ocr or not pcfg.module.enable_translate:
+            return
+        try:
+            from ballontranslator.utils.seam_repair import repair_chapter_seams
+            changed = repair_chapter_seams(self.imgtrans_proj, self.module_manager.translator)
+            if changed:
+                LOGGER.info("Chapter seam repair updated: " + ", ".join(changed))
+        except Exception as exc:
+            LOGGER.error(f"Chapter seam repair failed: {exc}")
+            return
+        for name in changed:
+            index = self.imgtrans_proj.pagename2idx(name)
+            if index >= 0:
+                self.on_pagtrans_finished(index)
+        self.imsave_thread.wait_for_saves(None)
 
     def run_next_dir(self) -> None:
         if len(self.exec_dirs) == 0:

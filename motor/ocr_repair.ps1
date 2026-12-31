@@ -1,7 +1,11 @@
 $ErrorActionPreference = 'Stop'
-$manifestPath = $args[0]
-$outPath = $args[1]
-$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$oneShot = $args.Count -ge 2
+$manifest = @()
+$outPath = $null
+if ($oneShot) {
+    $outPath = $args[1]
+    $manifest = Get-Content -LiteralPath $args[0] -Raw -Encoding UTF8 | ConvertFrom-Json
+}
 
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -189,20 +193,50 @@ function Score-Text([string]$text) {
     return ($words.Count * 3) - ($bad * 4) + [Math]::Min(20, $text.Length / 8)
 }
 
-$results = @()
-foreach ($item in $manifest) {
-    $mit = Repair-Text ([string]$item.mit)
-    $win = ''
-    if ($item.crop) { $win = Repair-Text (Get-OcrText ([string]$item.crop)) }
-    $chosen = $mit
-    $mitLetters = ([regex]::Matches($mit, "[A-Za-z]")).Count
-    $winLetters = ([regex]::Matches($win, "[A-Za-z]")).Count
-    $winDigits = ([regex]::Matches($win, "\d")).Count
-    if ($mitLetters -lt 2 -and $winLetters -ge 2 -and $winDigits -eq 0) {
-        $chosen = $win
-    } elseif ($winDigits -eq 0 -and $winLetters -gt $mitLetters + 6 -and (Score-Text $win) -gt (Score-Text $mit) + 4) {
-        $chosen = $win
+function Repair-Manifest($items) {
+    $results = @()
+    foreach ($item in @($items)) {
+        $mit = Repair-Text ([string]$item.mit)
+        $win = ''
+        if ($item.crop) { $win = Repair-Text (Get-OcrText ([string]$item.crop)) }
+        $chosen = $mit
+        $chosen = ([string]$chosen) -replace '[\x00-\x1F]', ' '
+        $mitLetters = ([regex]::Matches($mit, "[A-Za-z]")).Count
+        $winLetters = ([regex]::Matches($win, "[A-Za-z]")).Count
+        $winDigits = ([regex]::Matches($win, "\d")).Count
+        $digitsOk = $winDigits -le [Math]::Max(2, [int]($winLetters / 3))
+        if ($mitLetters -lt 2 -and $winLetters -ge 2 -and $digitsOk) {
+            $chosen = $win
+        } elseif ($digitsOk -and $winLetters -gt $mitLetters + 4 -and (Score-Text $win) -gt (Score-Text $mit) + 2) {
+            $chosen = $win
+        } elseif ($digitsOk -and $winLetters -ge 3 -and (Score-Text $win) -gt (Score-Text $mit) + 6) {
+            $chosen = $win
+        }
+        $chosen = ([string]$chosen) -replace '[\x00-\x1F]', ' '
+        $results += [pscustomobject]@{ id = $item.id; text = $chosen }
     }
-    $results += [pscustomobject]@{ id = $item.id; text = $chosen }
+    $json = $results | ConvertTo-Json -Compress
+    if ([string]::IsNullOrWhiteSpace($json)) { return '[]' }
+    if (-not $json.TrimStart().StartsWith('[')) { return "[$json]" }
+    return $json
 }
-$results | ConvertTo-Json -Compress | Set-Content -LiteralPath $outPath -Encoding UTF8
+
+if ($args.Count -ge 2) {
+    Repair-Manifest $manifest | Set-Content -LiteralPath $outPath -Encoding UTF8
+    return
+}
+
+[Console]::Out.WriteLine('ready')
+[Console]::Out.Flush()
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line -or $line.Trim().ToLowerInvariant() -eq 'exit') { break }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    try {
+        $items = $line | ConvertFrom-Json
+        [Console]::Out.WriteLine((Repair-Manifest $items))
+    } catch {
+        [Console]::Out.WriteLine('[]')
+    }
+    [Console]::Out.Flush()
+}

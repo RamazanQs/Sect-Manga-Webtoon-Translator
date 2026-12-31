@@ -322,8 +322,14 @@ class BaseTranslator(BaseModule):
             for translation in translations
         ]
 
+        from ballontranslator.utils.translation_polish import polish_translation
         for tr, blk in zip(translations, textblk_lst):
-            blk.translation = tr
+            blk.translation = polish_translation(
+                blk.get_text(),
+                tr,
+                self.lang_source,
+                self.lang_target,
+            )
 
     def on_page_translation_finished(
         self,

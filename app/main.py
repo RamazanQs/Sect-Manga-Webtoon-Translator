@@ -1339,7 +1339,6 @@ class MainWindow(QMainWindow):
         if not self._guard_ready():
             return
         self.translate_page.set_busy(True)
-        self.translate_page.progress.setValue(0)
         self.translate_page.log.clear()
         self.translate_page.stage.setText(t("preview_preparing"))
         row = self.translate_page.thumbs.currentRow()
@@ -1360,7 +1359,6 @@ class MainWindow(QMainWindow):
             if not self._guard_engine():
                 return
             self.translate_page.set_busy(True)
-            self.translate_page.progress.setValue(0)
             self.translate_page.log.clear()
             jobs = [{"title": job["title"], "pages": list(job["pages"])} for job in self.queue]
             self.queue_worker = QueueWorker(dict(self.settings), jobs)
@@ -1374,7 +1372,6 @@ class MainWindow(QMainWindow):
             return
         title = self.inputs[0].stem if len(self.inputs) == 1 else "bolum"
         self.translate_page.set_busy(True)
-        self.translate_page.progress.setValue(0)
         self.translate_page.log.clear()
         self.worker = Worker(dict(self.settings), list(self.pages), title)
         self.worker.logged.connect(self.translate_page.log.append)
@@ -1385,16 +1382,35 @@ class MainWindow(QMainWindow):
 
     def on_progress(self, stage: str, current: int, total: int) -> None:
         self.translate_page.stage.setText(f"{stage_label(stage)}: {current}/{total}")
-        if total:
-            self.translate_page.progress.setValue(int(current * 100 / total))
+        self.translate_page.progress.setVisible(True)
+        if total <= 0:
+            return
+        counts = getattr(self, "stage_counts", {})
+        previous = counts.get(stage, 0)
+        if current < previous or getattr(self, "stage_total", total) != total:
+            counts = {}
+            self.translate_page.progress.setValue(0)
+        self.stage_total = total
+        counts[stage] = max(counts.get(stage, 0), min(current, total))
+        self.stage_counts = counts
+        stages = ("Text Detection", "OCR", "Translation", "Inpaint")
+        done = sum(counts.get(name, 0) for name in stages)
+        value = min(99, int(99 * done / (4 * total)))
+        self.translate_page.progress.setValue(max(self.translate_page.progress.value(), value))
+
+    def show_finished_progress(self) -> None:
+        self.translate_page.set_busy(False)
+        self.translate_page.progress.setVisible(True)
+        self.translate_page.progress.setValue(100)
+        self.translate_page.stage.setVisible(False)
 
     def on_preview_done(self, original: str, translated: str, row: int) -> None:
-        self.translate_page.set_busy(False)
         self.preview_original = original
         self.preview_result = translated
         self.preview_row = row
         self.translate_page.thumbs.setCurrentRow(row)
         self.show_page(row)
+        self.show_finished_progress()
 
     def on_queue_done(self, chapter: str) -> None:
         if self.queue_worker is not None:
@@ -1403,7 +1419,7 @@ class MainWindow(QMainWindow):
         self.on_done(chapter)
 
     def on_done(self, chapter: str) -> None:
-        self.translate_page.set_busy(False)
+        self.show_finished_progress()
         self.last_chapter = chapter
         if 0 <= self.queue_index < len(self.queue):
             self.queue[self.queue_index]["chapter"] = chapter

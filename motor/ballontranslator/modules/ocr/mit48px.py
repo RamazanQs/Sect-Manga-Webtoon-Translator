@@ -151,12 +151,21 @@ class Model48pxOCR:
             N = len(indices)
             widths = [regions[i].shape[1] for i in indices]
             max_width = 4 * (max(widths) + 7) // 4
-            region = np.zeros((N, self.text_height, max_width, 3), dtype = np.uint8)
+            # Keep the network input on a small set of shapes. A new width or
+            # batch size otherwise pays a CUDA setup cost on every page.
+            for bucket in (256, 384, 512, 768, 1024, 1536, 2048):
+                if max_width <= bucket:
+                    max_width = bucket
+                    break
+            batch_n = chunk_size if N < chunk_size else N
+            region = np.zeros((batch_n, self.text_height, max_width, 3), dtype = np.uint8)
             for i, idx in enumerate(indices):
                 W = regions[idx].shape[1]
                 # Convert RGBA to RGB if necessary for model input
                 region_data = regions[idx]
                 region[i, :, : W, :]=region_data
+            if batch_n > N:
+                widths = widths + [16] * (batch_n - N)
 
             image_tensor = (torch.from_numpy(region).float() - 127.5) / 127.5
             image_tensor = einops.rearrange(image_tensor, 'N H W C -> N C H W')
@@ -167,6 +176,8 @@ class Model48pxOCR:
             with torch.no_grad():
                 ret = self.model.infer_beam_batch_tensor(image_tensor, widths, beams_k = 5, max_seq_length = 255)
             for i, (pred_chars_index, prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred) in enumerate(ret):
+                if i >= N:
+                    break
                 if prob < 0.2:
                     continue
                 has_fg = (fg_ind_pred[:, 1] > fg_ind_pred[:, 0])

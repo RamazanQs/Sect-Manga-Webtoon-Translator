@@ -60,7 +60,7 @@ def file_ready(path: Path) -> bool:
 
 def packages_ready() -> bool:
     site = ENGINE_DIR / "ballontrans_pylibs_win" / "Lib" / "site-packages"
-    return all((site / name).exists() for name in ("PyQt6", "cv2", "numpy", "PIL", "torch"))
+    return all((site / name).exists() for name in ("PyQt6", "cv2", "numpy", "PIL", "torch", "openai", "tiktoken"))
 
 
 def models_ready() -> bool:

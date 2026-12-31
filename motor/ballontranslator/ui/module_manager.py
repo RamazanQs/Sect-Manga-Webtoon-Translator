@@ -1,13 +1,16 @@
+import queue
+import re
 import threading
 import time
 from contextlib import nullcontext
 from typing import Callable, List, Optional, Union
 import os.path as osp
 
+import cv2
 import numpy as np
 from packaging.requirements import Requirement
 from qtpy.QtCore import QThread, Signal, QObject, QLocale, QTimer
-from qtpy.QtWidgets import QFileDialog, QMessageBox, QCheckBox
+from qtpy.QtWidgets import QApplication, QFileDialog, QMessageBox, QCheckBox
 
 from .funcmaps import get_maskseg_method
 from .packageinstall_thread import PackageInstallThread
@@ -529,13 +532,60 @@ class TextDetectThread(ModuleThread):
 class OCRThread(ModuleThread):
 
     finish_ocr_page = Signal(str)
+    ocr_server_started = Signal()
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__('ocr', OCR, *args, **kwargs)
+        self.serving_ocr = False
+        self._ocr_jobs: queue.Queue = queue.Queue()
 
     def setOCR(self, ocr: str):
+        self.stop_ocr_server()
         self.job = lambda : self._set_module(ocr)
         self.start()
-    
+
+    def run(self):
+        self.serving_ocr = False
+        super().run()
+        if self.last_set_success and self.module is not None:
+            self._serve_ocr()
+
+    def _serve_ocr(self) -> None:
+        self.serving_ocr = True
+        self.ocr_server_started.emit()
+        try:
+            while True:
+                job = self._ocr_jobs.get()
+                if job is None:
+                    break
+                fn, done, box = job
+                try:
+                    box["result"] = fn()
+                except Exception as exc:
+                    box["error"] = exc
+                finally:
+                    done.set()
+        finally:
+            self.serving_ocr = False
+
+    def stop_ocr_server(self) -> None:
+        if self.isRunning() and self.serving_ocr:
+            self._ocr_jobs.put(None)
+            self.wait(15000)
+
+    def run_ocr_sync(self, fn):
+        if QThread.currentThread() is self or not self.serving_ocr:
+            return fn()
+        done = threading.Event()
+        box = {}
+        self._ocr_jobs.put((fn, done, box))
+        while not done.wait(0.1):
+            if not self.isRunning():
+                raise RuntimeError("OCR thread stopped")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
     @property
     def ocr(self) -> OCRBase:
         return self.module
@@ -978,7 +1028,9 @@ class ImgtransThread(QThread):
             if hasattr(ocr_module, 'set_stop_event'):
                 ocr_module.set_stop_event(self.stop_event)
             try:
-                ocr_module.run_ocr(tgt_img, blk_list, split_textblk=True)
+                self.ocr_thread.run_ocr_sync(
+                    lambda: ocr_module.run_ocr(tgt_img, blk_list, split_textblk=True)
+                )
             except LLMUserActionRequiredError as e:
                 _show_llm_user_action_required_dialog(
                     e,
@@ -1198,16 +1250,25 @@ class ImgtransThread(QThread):
                     # full_page is an LLMOCR-only extension; preserve the
                     # historical two-argument contract for custom OCR modules.
                     if getattr(self.ocr, 'name', '') == LLM_OCR_KEY:
-                        ocr_result = self.ocr.run_ocr(
-                            img,
-                            blk_list,
-                            full_page=True,
+                        ocr_result = self.ocr_thread.run_ocr_sync(
+                            lambda: self.ocr.run_ocr(
+                                img,
+                                blk_list,
+                                full_page=True,
+                            )
                         )
                     else:
-                        ocr_result = self.ocr.run_ocr(img, blk_list)
+                        ocr_result = self.ocr_thread.run_ocr_sync(
+                            lambda: self.ocr.run_ocr(img, blk_list)
+                        )
                     if isinstance(ocr_result, list):
                         blk_list = ocr_result
+                    if mask is None:
+                        mask = self.imgtrans_proj.load_mask_by_imgname(imgname)
+                    blk_list, mask = self._recover_missed_sfx(img, blk_list, mask)
                     self.imgtrans_proj.pages[imgname] = blk_list
+                    if mask is not None:
+                        need_save_mask = True
                     self.ocr_counter += 1
 
                     if pcfg.restore_ocr_empty:
@@ -1301,7 +1362,22 @@ class ImgtransThread(QThread):
                     
                 if mask is not None or cfg_module.inpainter == LLM_INPAINT_KEY:
                     try:
+                        _tighten_sfx_blocks(img, blk_list)
+                        if mask is not None:
+                            for blk in blk_list:
+                                if _sfx_letters(blk):
+                                    mask = _paint_sfx_mask(img, mask, blk)
                         inpainted = self.inpainter.inpaint(img, mask, blk_list)
+                        inpainted = _erase_edge_caption_ink(img, inpainted, blk_list)
+                        inpainted = _erase_bubble_remnants(img, inpainted, blk_list)
+                        inpainted = _restore_cleared_art(img, inpainted, blk_list)
+                        inpainted = _repair_caption_frames(img, inpainted)
+                        inpainted = _erase_bubble_remnants(img, inpainted, blk_list)
+                        inpainted = _restore_bubble_outlines(img, inpainted, blk_list)
+                        inpainted = _rebuild_sfx_background(img, inpainted, blk_list)
+                        inpainted = _erase_sfx_remnants(img, inpainted, blk_list)
+                        inpainted = _erase_empty_letter_marks(img, inpainted, blk_list)
+                        inpainted = _restore_bubble_outlines(img, inpainted, blk_list)
                         self.imgtrans_proj.save_inpainted(imgname, inpainted)
                     except LLMUserActionRequiredError as e:
                         _show_llm_user_action_required_dialog(
@@ -1353,6 +1429,60 @@ class ImgtransThread(QThread):
                 self.update_translate_progress.emit(self.translate_counter)
 
         self._emit_pipeline_stopped_if_ready(imgtrans_running=False)
+
+    def _recover_missed_sfx(self, img: np.ndarray, blk_list: List[TextBlock], mask):
+        source = str(getattr(pcfg.module, "translate_source", "") or "")
+        if source.lower() not in {"english", "en", "ingilizce"}:
+            return blk_list, mask
+        if img is None or self.ocr is None:
+            return blk_list, mask
+        spoken = [blk for blk in blk_list if (blk.get_text() or "").strip()]
+        boxes = _missed_sfx_boxes(img, spoken)
+        if not boxes:
+            return blk_list, mask
+        candidates = []
+        im_h, im_w = img.shape[:2]
+        for x1, y1, x2, y2 in boxes:
+            px1, py1 = max(0, x1 - 8), max(0, y1 - 8)
+            px2, py2 = min(im_w, x2 + 8), min(im_h, y2 + 8)
+            candidates.append(TextBlock(
+                xyxy=[px1, py1, px2, py2],
+                lines=[[[px1, py1], [px2, py1], [px2, py2], [px1, py2]]],
+            ))
+        try:
+            self.ocr_thread.run_ocr_sync(lambda: self.ocr.run_ocr(img, candidates))
+        except Exception as exc:
+            LOGGER.warning(f"Missed text recovery failed: {exc}")
+            return blk_list, mask
+        from ballontranslator.utils.translation_polish import _SFX
+        known = {re.sub(r"[^A-Z]", "", (blk.get_text() or "").upper()) for blk in spoken}
+        chosen = {}
+        for block, box in zip(candidates, boxes):
+            letters = re.sub(r"[^A-Za-z]", "", block.get_text() or "").upper()
+            if letters not in _SFX:
+                continue
+            if letters in known:
+                continue
+            if _sfx_claimed(spoken, *box):
+                continue
+            score = _sfx_ink_score(img, box)
+            previous = chosen.get(letters)
+            if previous is None or score > previous[0]:
+                chosen[letters] = (score, block, box)
+        added = []
+        for letters, (_score, block, box) in chosen.items():
+            x1, y1, x2, y2 = box
+            block.xyxy = [x1, y1, x2, y2]
+            block.lines = [[[x1, y1], [x2, y1], [x2, y2], [x1, y2]]]
+            block.text = letters
+            block.label = "recovered-sfx"
+            _tighten_sfx_block(img, block)
+            added.append(block)
+            mask = _paint_sfx_mask(img, mask, block)
+        if added:
+            blk_list = list(blk_list) + added
+            LOGGER.info("Recovered missed text: " + ", ".join(blk.get_text() for blk in added))
+        return blk_list, mask
 
     def detect_finished(self) -> bool:
         if self.imgtrans_proj is None:
@@ -1494,6 +1624,10 @@ class ModuleManager(QObject):
             module_thread.module_prepare_progress.connect(self.on_module_prepare_progress)
             module_thread.finish_set_module.connect(lambda th=module_thread: self.on_module_prepare_finished(th))
             module_thread.finished.connect(self._continue_pending_prepare)
+        self.ocr_thread.ocr_server_started.connect(self._continue_pending_prepare)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.ocr_thread.stop_ocr_server)
 
         self.package_install_thread = PackageInstallThread()
         self.package_install_thread.package_prepare_progress.connect(self.on_module_prepare_progress)
@@ -1621,7 +1755,8 @@ class ModuleManager(QObject):
         while self._pending_prepare_queue:
             module_key, module_name = self._pending_prepare_queue[0]
             # A preparation signal can arrive before native work leaves run().
-            if self._thread_for_module_key(module_key).isRunning():
+            thread = self._thread_for_module_key(module_key)
+            if thread.isRunning() and not getattr(thread, "serving_ocr", False):
                 return
             if self._module_ready(module_key, module_name):
                 self._pending_prepare_queue.pop(0)
@@ -2085,6 +2220,7 @@ class ModuleManager(QObject):
         if self.textdetect_thread.isRunning():
             self.textdetect_thread.quit()
         if self.ocr_thread.isRunning():
+            self.ocr_thread.stop_ocr_server()
             self.ocr_thread.quit()
         if self.inpaint_thread.isRunning():
             if self.inpaint_thread.pipeline_stop_event is not None:
@@ -2096,7 +2232,10 @@ class ModuleManager(QObject):
     def _module_preparation_running(self) -> bool:
         module_threads = [self.textdetect_thread, self.ocr_thread, self.translate_thread, self.inpaint_thread]
         package_running = self.package_install_thread is not None and self.package_install_thread.isRunning()
-        return package_running or any(thread.isRunning() for thread in module_threads)
+        return package_running or any(
+            thread.isRunning() and not getattr(thread, "serving_ocr", False)
+            for thread in module_threads
+        )
 
     def _selected_modules(self) -> List[tuple]:
         return [
@@ -2386,10 +2525,12 @@ class ModuleManager(QObject):
     def setOCR(self, ocr: str = None):
         if ocr is None:
             ocr = cfg_module.ocr
-        if self.ocr_thread.isRunning():
+        if self.ocr_thread.isRunning() and not self.ocr_thread.serving_ocr:
             LOGGER.warning('Cancelling a running OCR/module preparation thread.')
             self.ocr_thread.requestCancelModuleInit()
             return
+        if self.ocr_thread.serving_ocr:
+            self.ocr_thread.stop_ocr_server()
         self._clear_install_retry_if_standalone_prepare()
         self._show_prepare_dialog(self.ocr_thread, ocr)
         self.ocr_thread.setOCR(ocr)
@@ -2630,3 +2771,1440 @@ class ModuleManager(QObject):
             # process. Let it finish, discard its result, then run the next page.
             if self.inpaint_thread.pipeline_stop_event is not None:
                 self.inpaint_thread.pipeline_stop_event.set()
+
+
+def _restore_cleared_art(original: np.ndarray, inpainted: np.ndarray, blocks: List[TextBlock]) -> np.ndarray:
+    if original is None or inpainted is None or not blocks:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    im_h, im_w = gray.shape[:2]
+    for blk in blocks:
+        if (blk.get_text() or "").strip() or (blk.translation or "").strip():
+            continue
+        x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+        x1, y1 = max(0, x1 - 4), max(0, y1 - 4)
+        x2, y2 = min(im_w, x2 + 4), min(im_h, y2 + 4)
+        region = gray[y1:y2, x1:x2]
+        if region.size == 0 or float((region > 210).mean()) >= 0.55:
+            continue
+        result[y1:y2, x1:x2] = original[y1:y2, x1:x2]
+    return result
+
+
+def _thin_caption_rows(horiz: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    if rows.size == 0:
+        return rows
+    kept = []
+    start = int(rows[0])
+    prev = start
+    group = [start]
+    def flush(items: list[int]) -> None:
+        if items and items[-1] - items[0] + 1 <= 4:
+            kept.extend(items)
+    for row in rows[1:]:
+        row = int(row)
+        if row <= prev + 1:
+            group.append(row)
+        else:
+            flush(group)
+            group = [row]
+        prev = row
+    flush(group)
+    return np.array(kept, dtype=np.int32)
+
+
+def _caption_strokes(gray: np.ndarray) -> np.ndarray:
+    dark = (gray < 160).astype(np.uint8) * 255
+    horiz = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (48, 1)))
+    vert = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 54)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(vert, 8)
+    kept = np.zeros_like(vert)
+    for index in range(1, count):
+        if int(stats[index][3]) >= 54:
+            kept[labels == index] = 255
+    return cv2.dilate(cv2.bitwise_or(horiz, kept), cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+
+
+def _erase_edge_band_scraps(original: np.ndarray, inpainted: np.ndarray) -> np.ndarray:
+    if original is None or inpainted is None:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    im_h, im_w = gray.shape[:2]
+    for y0, y1 in ((0, min(im_h, 56)), (max(0, im_h - 56), im_h)):
+        region = gray[y0:y1]
+        if region.size == 0 or float((region > 210).mean()) < 0.58:
+            continue
+        current = result[y0:y1]
+        current_gray = current.mean(axis=2) if current.ndim == 3 else current
+        dark = ((region < 165) | (current_gray < 175)).astype(np.uint8) * 255
+        strokes = _caption_strokes(gray)[y0:y1]
+        scraps = cv2.bitwise_and(dark, cv2.bitwise_not(strokes))
+        light = cv2.boxFilter((region > 200).astype(np.float32), -1, (7, 7))
+        scraps[light < 0.35] = 0
+        scraps = cv2.dilate(scraps, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        scraps[strokes > 0] = 0
+        if y0 == 0:
+            top_dark = ((region[: min(18, region.shape[0])] < 175) | (current_gray[: min(18, current_gray.shape[0])] < 185)).astype(np.uint8) * 255
+            top_strokes = strokes[: top_dark.shape[0]]
+            top_dark[top_strokes > 0] = 0
+            scraps[: top_dark.shape[0]] = cv2.bitwise_or(scraps[: top_dark.shape[0]], top_dark)
+            scraps[strokes > 0] = 0
+        if np.any(scraps):
+            current[scraps > 0] = (255, 255, 255)
+            result[y0:y1] = current
+    return result
+
+
+def _repair_caption_frames(original: np.ndarray, inpainted: np.ndarray) -> np.ndarray:
+    if original is None or inpainted is None:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    if result.ndim == 3 and original.ndim == 3 and result.shape[2] == 3 and original.shape[2] == 3:
+        # Saved pages may be BGR or RGB; compare in grayscale and copy source pixels as stored.
+        pass
+    im_h, im_w = gray.shape[:2]
+    for y0, y1 in ((0, min(im_h, 120)), (max(0, im_h - 120), im_h)):
+        region = gray[y0:y1]
+        if region.size == 0 or float((region > 210).mean()) < 0.72:
+            continue
+        dark = (region < 150).astype(np.uint8) * 255
+        horiz = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (80, 1)))
+        raw_rows = np.where((horiz > 0).sum(axis=1) >= 80)[0]
+        rows = _thin_caption_rows(horiz, raw_rows)
+        if rows.size == 0:
+            continue
+        border_cols = []
+        for row in rows:
+            xs = np.where(horiz[row] > 0)[0]
+            if xs.size and int(xs.max()) - int(xs.min()) >= 160:
+                border_cols.extend((int(xs.min()), int(xs.max())))
+        left_cols = [col for col in border_cols if col < im_w / 2]
+        right_cols = [col for col in border_cols if col >= im_w / 2]
+        if not left_cols or not right_cols:
+            continue
+        left = int(np.median(left_cols))
+        right = int(np.median(right_cols))
+        if right - left < 60:
+            continue
+        top = 0 if y0 == 0 else int(rows.min())
+        bottom = region.shape[0] - 1 if y1 == im_h else int(rows.max())
+        interior = region[top:bottom + 1, left:right + 1]
+        if interior.size == 0 or float(interior.mean()) < 200:
+            continue
+        frame = np.zeros(region.shape, np.uint8)
+        for row in rows:
+            frame[max(0, int(row) - 1):int(row) + 2, max(0, left - 2):min(region.shape[1], right + 3)] = 255
+        frame[top:bottom + 1, max(0, left - 2):min(region.shape[1], left + 3)] = 255
+        frame[top:bottom + 1, max(0, right - 2):min(region.shape[1], right + 3)] = 255
+        current = result[y0:y1]
+        current_gray = current.mean(axis=2) if current.ndim == 3 else current
+        leftover = np.zeros(region.shape, np.uint8)
+        x_left = left + 3
+        x_right = max(x_left + 1, right - 2)
+        leftover[top:bottom + 1, x_left:x_right] = (current_gray[top:bottom + 1, x_left:x_right] < 200).astype(np.uint8) * 255
+        leftover = cv2.dilate(leftover, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        strokes = _caption_strokes(region)
+        leftover[frame > 0] = 0
+        leftover[strokes > 0] = 0
+        fill = result[y0:y1]
+        fill[leftover > 0] = (255, 255, 255)
+        lost = ((frame > 0) | (strokes > 0)) & (current_gray > 175) & (region < 160)
+        fill[lost] = original[y0:y1][lost]
+        result[y0:y1] = fill
+    result = _erase_edge_band_scraps(original, result)
+    result = _erase_edge_letter_stubs(original, result)
+    return result
+
+
+def _erase_edge_caption_ink(original: np.ndarray, inpainted: np.ndarray, blocks: List[TextBlock]) -> np.ndarray:
+    if original is None or inpainted is None or not blocks:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    im_h, im_w = gray.shape[:2]
+    for blk in blocks:
+        if _sfx_letters(blk):
+            continue
+        x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+        if y1 > 36 and y2 < im_h - 36:
+            continue
+        near_top = y1 <= 36
+        near_bottom = y2 >= im_h - 36
+        x1, x2 = max(0, x1 - 6), min(im_w, x2 + 6)
+        if near_top:
+            y1, y2 = 0, min(im_h, max(y2, 0) , 78)
+            y2 = min(im_h, 78)
+        elif near_bottom:
+            y1, y2 = max(0, im_h - 78), im_h
+        else:
+            continue
+        region = gray[y1:y2, x1:x2]
+        if region.size == 0 or float((region > 200).mean()) < 0.42:
+            continue
+        dark = (region < 170).astype(np.uint8) * 255
+        horiz = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (24, 1)))
+        vert = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 42)))
+        letters = cv2.bitwise_and(dark, cv2.bitwise_not(cv2.bitwise_or(horiz, vert)))
+        light = cv2.boxFilter((region > 200).astype(np.float32), -1, (7, 7))
+        letters[light < 0.42] = 0
+        letters = cv2.dilate(letters, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        letters[light < 0.32] = 0
+        if not np.any(letters):
+            continue
+        fill = result[y1:y2, x1:x2]
+        fill[letters > 0] = (255, 255, 255)
+        result[y1:y2, x1:x2] = fill
+    return result
+
+
+def _erase_bubble_remnants(original: np.ndarray, inpainted: np.ndarray, blocks: List[TextBlock]) -> np.ndarray:
+    if original is None or inpainted is None or not blocks:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    im_h, im_w = gray.shape[:2]
+    for blk in blocks:
+        if not (blk.translation or "").strip():
+            continue
+        if _sfx_letters(blk):
+            continue
+        x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+        x1, y1 = max(0, x1 - 22), max(0, y1 - 18)
+        x2, y2 = min(im_w, x2 + 22), min(im_h, y2 + 18)
+        x1, y1, x2, y2 = _expand_white_region(gray, x1, y1, x2, y2)
+        if y1 <= 12:
+            y1 = 0
+        if y2 >= im_h - 12:
+            y2 = im_h
+        region = gray[y1:y2, x1:x2]
+        edge_band = y1 <= 0 or y2 >= im_h
+        white_need = 0.34 if edge_band else 0.50
+        if region.size == 0 or float((region > 200).mean()) < white_need:
+            continue
+        current = result[y1:y2, x1:x2]
+        current_gray = current.mean(axis=2) if current.ndim == 3 else current
+        still = np.abs(current_gray.astype(np.int16) - region.astype(np.int16)) < 30
+        light_frac = cv2.boxFilter((region > 200).astype(np.float32), -1, (11, 11))
+        letters = ((region < 185) & (light_frac > 0.42) & still).astype(np.uint8) * 255
+        strokes = _caption_strokes(region)
+        letters[strokes > 0] = 0
+        letters = cv2.dilate(letters, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        letters[strokes > 0] = 0
+        letters[~still] = 0
+        drop = ((current_gray < 220) & still & ((letters > 0) | ((current_gray < 190) & (light_frac > 0.55)))).astype(np.uint8) * 255
+        dark = (current_gray < 210).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, 8)
+        height, width = dark.shape
+        if count > 1:
+            for index in range(1, count):
+                x, y, w, h, area = [int(v) for v in stats[index]]
+                touches = x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1
+                if area > 1400 or w > width * 0.62 or h > height * 0.62:
+                    continue
+                if touches and area > 900 and not edge_band:
+                    continue
+                cx = min(width - 1, x + w // 2)
+                cy = min(height - 1, y + h // 2)
+                if light_frac[cy, cx] < 0.40 and area > 80:
+                    continue
+                if not np.any(still[labels == index]):
+                    continue
+                drop[labels == index] = 255
+        drop = cv2.dilate(drop, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        drop[~still] = 0
+        drop[strokes > 0] = 0
+        outline = np.zeros(region.shape, np.uint8)
+        dark_outline = (region < 95).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(dark_outline, 8)
+        for index in range(1, count):
+            x, y, w, h, area = [int(v) for v in stats[index]]
+            if (w >= 40 or h >= 36) and area / max(1, w * h) <= 0.38:
+                outline[labels == index] = 255
+        outline = cv2.dilate(outline, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        drop[outline > 0] = 0
+        drop[strokes > 0] = 0
+        small = (current_gray < 160).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(small, 8)
+        for index in range(1, count):
+            x, y, w, h, area = [int(v) for v in stats[index]]
+            if area < 4 or area > 180 or w > 28 or h > 28:
+                continue
+            cx = min(width - 1, x + max(0, w // 2))
+            cy = min(height - 1, y + max(0, h // 2))
+            if light_frac[cy, cx] < 0.50:
+                continue
+            if not np.any(still[labels == index]):
+                continue
+            drop[labels == index] = 255
+        drop[outline > 0] = 0
+        drop[strokes > 0] = 0
+        drop[~still] = 0
+        specks = ((current_gray < 205) & (light_frac > 0.62) & still).astype(np.uint8) * 255
+        pale = ((current_gray < 236) & (current_gray > 150) & (light_frac > 0.78)).astype(np.uint8) * 255
+        specks = cv2.bitwise_or(specks, pale)
+        specks[outline > 0] = 0
+        specks[strokes > 0] = 0
+        drop = cv2.bitwise_or(drop, specks)
+        current[drop > 0] = (255, 255, 255)
+        if not _caption_frame(region):
+            interior = _white_bubble_interior(region, blk.xyxy, x1, y1)
+            if interior is None and float((region > 210).mean()) >= 0.42:
+                interior = _fuzzy_bubble_interior(region)
+            hull = _bubble_hull_mask(interior)
+            if hull is not None:
+                dist = cv2.distanceTransform(hull, cv2.DIST_L2, 3)
+                protect = (region < 120) & (dist < 7)
+                leftover = (hull > 0) & ~protect & (current.mean(axis=2) < 248)
+                current[leftover] = (255, 255, 255)
+                ghost = (hull > 0) & (dist >= 8) & (current.mean(axis=2) < 246) & (region > 140)
+                current[ghost] = (255, 255, 255)
+        result[y1:y2, x1:x2] = current
+    return result
+
+
+def _expand_white_region(gray: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int]:
+    if gray is None or gray.size == 0:
+        return x1, y1, x2, y2
+    im_h, im_w = gray.shape[:2]
+    for _ in range(36):
+        grew = False
+        if x1 > 0 and float((gray[y1:y2, x1 - 1] > 205).mean()) >= 0.72:
+            x1 -= 1
+            grew = True
+        if x2 < im_w and float((gray[y1:y2, min(im_w - 1, x2)] > 205).mean()) >= 0.72:
+            x2 += 1
+            grew = True
+        if y1 > 0 and float((gray[y1 - 1, x1:x2] > 205).mean()) >= 0.72:
+            y1 -= 1
+            grew = True
+        if y2 < im_h and float((gray[min(im_h - 1, y2), x1:x2] > 205).mean()) >= 0.72:
+            y2 += 1
+            grew = True
+        if not grew:
+            break
+    return max(0, x1 - 4), max(0, y1 - 4), min(im_w, x2 + 4), min(im_h, y2 + 4)
+
+
+def _caption_frame(region: np.ndarray) -> bool:
+    if region is None or region.size == 0:
+        return False
+    dark = region < 80
+    height, width = region.shape[:2]
+
+    def thin_centers(flags) -> list:
+        centers = []
+        index = 0
+        length = len(flags)
+        while index < length:
+            if not flags[index]:
+                index += 1
+                continue
+            start = index
+            while index < length and flags[index]:
+                index += 1
+            if index - start <= 5:
+                centers.append((start + index - 1) / 2)
+        return centers
+
+    def far_apart(centers, span: int) -> bool:
+        return any(right - left >= span * 0.35 for left in centers for right in centers)
+
+    horiz_flags = []
+    for y in range(height):
+        row = dark[y]
+        horiz_flags.append(float(row.mean()) > 0.28 and int(row.sum()) > width * 0.42)
+    vert_flags = []
+    for x in range(width):
+        col = dark[:, x]
+        vert_flags.append(float(col.mean()) > 0.28 and int(col.sum()) > height * 0.42)
+    return far_apart(thin_centers(horiz_flags), height) or far_apart(thin_centers(vert_flags), width)
+
+
+def _bubble_hull_mask(interior: np.ndarray):
+    if interior is None or interior.size == 0:
+        return None
+    ys, xs = np.where(interior > 0)
+    if len(xs) < 40:
+        return None
+    hull = cv2.convexHull(np.stack([xs, ys], axis=1).astype(np.int32))
+    mask = np.zeros(interior.shape, np.uint8)
+    cv2.fillConvexPoly(mask, hull, 255)
+    mask = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    if int((mask > 0).sum()) < 300:
+        return None
+    if float((mask > 0).mean()) > 0.97 and int((interior > 0).sum()) < interior.size * 0.2:
+        return None
+    return mask
+
+
+def _fill_mask_holes(mask: np.ndarray) -> np.ndarray:
+    if mask is None or mask.size == 0:
+        return mask
+    height, width = mask.shape[:2]
+    flood = cv2.bitwise_not(mask)
+    hole_mask = np.zeros((height + 2, width + 2), np.uint8)
+    for x in range(width):
+        if flood[0, x] == 255:
+            cv2.floodFill(flood, hole_mask, (x, 0), 0)
+        if flood[height - 1, x] == 255:
+            cv2.floodFill(flood, hole_mask, (x, height - 1), 0)
+    for y in range(height):
+        if flood[y, 0] == 255:
+            cv2.floodFill(flood, hole_mask, (0, y), 0)
+        if flood[y, width - 1] == 255:
+            cv2.floodFill(flood, hole_mask, (width - 1, y), 0)
+    filled = cv2.bitwise_or(mask, flood)
+    if int((filled > 0).sum()) > mask.size * 0.92:
+        return mask
+    return filled
+
+
+def _white_bubble_interior(region: np.ndarray, xyxy, origin_x: int, origin_y: int):
+    if region is None or region.size == 0:
+        return None
+    if float((region > 205).mean()) < 0.28:
+        return None
+    height, width = region.shape
+    barrier = (region < 125).astype(np.uint8) * 255
+    barrier = cv2.dilate(barrier, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    barrier = cv2.morphologyEx(barrier, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    canvas = np.full(region.shape, 255, np.uint8)
+    canvas[barrier > 0] = 0
+    bx1, by1, bx2, by2 = [int(v) for v in xyxy]
+    cx = min(width - 1, max(0, (bx1 + bx2) // 2 - origin_x))
+    cy = min(height - 1, max(0, (by1 + by2) // 2 - origin_y))
+    if canvas[cy, cx] == 0:
+        found = False
+        for radius in range(1, 36):
+            y0, y1 = max(0, cy - radius), min(height, cy + radius + 1)
+            x0, x1 = max(0, cx - radius), min(width, cx + radius + 1)
+            ys, xs = np.where(canvas[y0:y1, x0:x1] > 0)
+            if len(xs):
+                cx, cy = int(xs[0] + x0), int(ys[0] + y0)
+                found = True
+                break
+        if not found:
+            return None
+    cv2.floodFill(canvas, None, (cx, cy), 128)
+    interior = (canvas == 128).astype(np.uint8) * 255
+    area = int((interior > 0).sum())
+    if area < 400 or area > region.size * 0.94:
+        return None
+    if _caption_frame(region):
+        return None
+    light = cv2.boxFilter((region > 190).astype(np.float32), -1, (15, 15))
+    leaked = (interior > 0) & (light < 0.22) & (region > 135)
+    if int(leaked.sum()) > max(40, int(area * 0.06)):
+        return None
+    interior = cv2.dilate(interior, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    outline = ((region < 95) & (light < 0.42)).astype(np.uint8) * 255
+    outline = cv2.dilate(outline, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    interior[outline > 0] = 0
+    if int((interior > 0).sum()) < 300:
+        return None
+    return interior
+
+
+def _fuzzy_bubble_interior(region: np.ndarray):
+    if region is None or region.size == 0:
+        return None
+    white = (region > 215).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(white, 8)
+    if count <= 1:
+        return None
+    best = 1 + int(np.argmax(stats[1:, 4]))
+    if int(stats[best][4]) < 500:
+        return None
+    blob = (labels == best).astype(np.uint8) * 255
+    blob = cv2.morphologyEx(blob, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+    height, width = blob.shape
+    flood = blob.copy()
+    mask = np.zeros((height + 2, width + 2), np.uint8)
+    flooded = False
+    for x in range(width):
+        for y in (0, height - 1):
+            if flood[y, x] == 0:
+                cv2.floodFill(flood, mask, (x, y), 255)
+                flooded = True
+    for y in range(height):
+        for x in (0, width - 1):
+            if flood[y, x] == 0:
+                cv2.floodFill(flood, mask, (x, y), 255)
+                flooded = True
+    if not flooded:
+        return None
+    interior = cv2.bitwise_or(blob, cv2.bitwise_not(flood))
+    if int((interior > 0).sum()) > region.size * 0.94:
+        return None
+    if _caption_frame(region):
+        return None
+    light = cv2.boxFilter((region > 190).astype(np.float32), -1, (15, 15))
+    interior[light < 0.35] = 0
+    if int((interior > 0).sum()) < 300:
+        return None
+    return interior
+
+
+def _erase_edge_letter_stubs(original: np.ndarray, inpainted: np.ndarray) -> np.ndarray:
+    if original is None or inpainted is None:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    im_h, im_w = gray.shape[:2]
+    for y0, y1 in ((0, min(im_h, 36)), (max(0, im_h - 36), im_h)):
+        band = gray[y0:y1]
+        if band.size == 0 or float((band > 200).mean()) < 0.28:
+            continue
+        current = result[y0:y1]
+        current_gray = current.mean(axis=2) if current.ndim == 3 else current
+        dark = ((band < 185) | (current_gray < 200)).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, 8)
+        drop = np.zeros(band.shape, np.uint8)
+        for index in range(1, count):
+            x, y, w, h, area = [int(v) for v in stats[index]]
+            if area < 3 or area > 1200 or w > 180 or h > 34:
+                continue
+            if w >= 48 and h <= 4:
+                continue
+            drop[labels == index] = 255
+        light = cv2.boxFilter((band > 200).astype(np.float32), -1, (9, 9))
+        specks = ((current_gray < 210) & (light > 0.55)).astype(np.uint8) * 255
+        strokes = _caption_strokes(band)
+        specks[strokes > 0] = 0
+        drop = cv2.bitwise_or(drop, specks)
+        if not np.any(drop):
+            continue
+        drop = cv2.dilate(drop, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        drop[strokes > 0] = 0
+        current[drop > 0] = (255, 255, 255)
+        result[y0:y1] = current
+    return result
+
+
+def _restore_bubble_outlines(original: np.ndarray, inpainted: np.ndarray, blocks=None) -> np.ndarray:
+    if original is None or inpainted is None:
+        return inpainted
+    gray_o = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    gray_i = cv2.cvtColor(inpainted, cv2.COLOR_RGB2GRAY) if inpainted.ndim == 3 else inpainted
+    dark = (gray_o < 90).astype(np.uint8) * 255
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark, 8)
+    keep = np.zeros_like(dark)
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 50 or w < 48 or h < 28:
+            continue
+        if area / max(1, w * h) > 0.22:
+            continue
+        keep[labels == index] = 255
+    light_frac = cv2.boxFilter((gray_o > 200).astype(np.float32), -1, (11, 11))
+    keep[(gray_o < 120) & (light_frac > 0.74)] = 0
+    if blocks:
+        im_h, im_w = gray_o.shape[:2]
+        for block in blocks:
+            word = _sfx_letters(block)
+            if not word:
+                continue
+            x1, y1, x2, y2 = [int(v) for v in block.xyxy]
+            x1, y1 = max(0, x1 - 12), max(0, y1 - 12)
+            x2, y2 = min(im_w, x2 + 12), min(im_h, y2 + 12)
+            crop = original[y1:y2, x1:x2]
+            if crop.size == 0 or crop.ndim != 3:
+                continue
+            letters = _sfx_word_mask(crop, word)
+            if int((letters > 0).sum()) < 20:
+                continue
+            letters = cv2.dilate(letters, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            keep[y1:y2, x1:x2][letters > 0] = 0
+    lost = (keep > 0) & (gray_i > 175) & (gray_o < 110)
+    if not np.any(lost):
+        return inpainted
+    result = inpainted.copy()
+    result[lost] = original[lost]
+    return result
+
+
+def _sfx_ink_score(img: np.ndarray, box: tuple[int, int, int, int]) -> float:
+    x1, y1, x2, y2 = box
+    crop = img[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
+    if crop.size == 0 or crop.ndim != 3:
+        return 0.0
+    mx = crop.max(axis=2).astype(np.int16)
+    mn = crop.min(axis=2).astype(np.int16)
+    return float((((mx - mn) > 48) & (mx > 70)).mean())
+
+
+def _tighten_sfx_blocks(img: np.ndarray, blocks: List[TextBlock]) -> None:
+    if img is None or not blocks:
+        return
+    for block in blocks:
+        if _sfx_letters(block):
+            _tighten_sfx_block(img, block)
+
+
+def _tighten_sfx_block(img: np.ndarray, block: TextBlock) -> None:
+    if img is None or img.ndim != 3:
+        return
+    im_h, im_w = img.shape[:2]
+    x1, y1, x2, y2 = [int(v) for v in block.xyxy]
+    pad_x = 220 if _sfx_letters(block) in {"TREMBLE", "TIREMBLE", "SHAKE", "YELL"} else 130
+    x1, y1 = max(0, x1 - pad_x), max(0, y1 - 40)
+    x2, y2 = min(im_w, x2 + pad_x), min(im_h, y2 + 40)
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return
+    word = _sfx_letters(block)
+    ox1, oy1, ox2, oy2 = [int(v) for v in block.xyxy]
+    original_crop = img[max(0, oy1):min(im_h, oy2), max(0, ox1):min(im_w, ox2)]
+    if word in {"EAGER", "UPSET"} and original_crop.size:
+        local_mask = _sfx_word_mask(original_crop, word)
+        if int((local_mask > 0).sum()) >= 80:
+            return
+    ink = _sfx_word_mask(crop, word)
+    local = np.zeros(ink.shape, np.uint8)
+    lx1, ly1 = max(0, ox1 - x1), max(0, oy1 - y1)
+    lx2, ly2 = min(ink.shape[1], ox2 - x1), min(ink.shape[0], oy2 - y1)
+    if lx2 > lx1 and ly2 > ly1:
+        local[ly1:ly2, lx1:lx2] = 255
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((ink > 0).astype(np.uint8), 8)
+    chosen = np.zeros_like(ink)
+    window = max(1, ink.shape[0] * ink.shape[1])
+    for index in range(1, count):
+        area = int(stats[index][4])
+        if area < 24 or area > window * 0.42:
+            continue
+        component = labels == index
+        if local.any() and int((component & (local > 0)).sum()) < max(8, int(area * 0.12)):
+            cx = int(stats[index][0] + stats[index][2] / 2)
+            cy = int(stats[index][1] + stats[index][3] / 2)
+            reach = 110 if word in {"TREMBLE", "TIREMBLE", "SHAKE", "YELL"} else 36
+            if not (lx1 - reach <= cx <= lx2 + reach and ly1 - 36 <= cy <= ly2 + 36):
+                continue
+        chosen[component] = 255
+    if int((chosen > 0).sum()) >= 24:
+        ink = chosen
+    ys, xs = np.where(ink > 0)
+    if len(xs) < 12:
+        return
+    nx1 = max(0, x1 + int(xs.min()) - 10)
+    ny1 = max(0, y1 + int(ys.min()) - 10)
+    nx2 = min(im_w, x1 + int(xs.max()) + 11)
+    ny2 = min(im_h, y1 + int(ys.max()) + 11)
+    if nx2 - nx1 < 16 or ny2 - ny1 < 14:
+        return
+    ox1, oy1, ox2, oy2 = [int(v) for v in block.xyxy]
+    original_area = max(1, (ox2 - ox1) * (oy2 - oy1))
+    letter_area = max(1, (nx2 - nx1) * (ny2 - ny1))
+    if letter_area > original_area * 1.8:
+        return
+    block.xyxy = [nx1, ny1, nx2, ny2]
+    block.lines = [[[nx1, ny1], [nx2, ny1], [nx2, ny2], [nx1, ny2]]]
+    block._bounding_rect = None
+
+
+def _sfx_ink_mask(crop: np.ndarray) -> np.ndarray:
+    if crop is None or crop.size == 0:
+        return np.zeros((1, 1), np.uint8)
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
+    box_h, box_w = gray.shape[:2]
+    if float(gray.mean()) < 145:
+        bright = (gray > max(188, int(gray.mean()) + 36)).astype(np.uint8) * 255
+        bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(bright, 8)
+        keep = np.zeros_like(bright)
+        for index in range(1, count):
+            x, y, w, h, area = [int(v) for v in stats[index]]
+            if 12 <= area <= 1800 and w < box_w * 0.9 and h < box_h * 0.9:
+                keep[labels == index] = 255
+        return keep
+    cleaned = (gray < 130).astype(np.uint8) * 255
+    min_run = max(36, int(box_w * 0.34))
+    for y in range(box_h):
+        x = 0
+        while x < box_w:
+            if cleaned[y, x] == 0:
+                x += 1
+                continue
+            start = x
+            while x < box_w and cleaned[y, x] > 0:
+                x += 1
+            if x - start >= min_run:
+                cleaned[y, start:x] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, 8)
+    keep = np.zeros_like(cleaned)
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 8 or area > 2600 or w > box_w * 0.96 or h > box_h * 0.9:
+            continue
+        keep[labels == index] = 255
+    return keep
+
+
+def _sfx_color_mask(crop: np.ndarray) -> np.ndarray:
+    if crop is None or crop.size == 0 or crop.ndim != 3:
+        return np.zeros((1, 1), np.uint8)
+    mx = crop.max(axis=2).astype(np.int16)
+    mn = crop.min(axis=2).astype(np.int16)
+    sat = (((mx - mn) > 36) & (mx > 70)).astype(np.uint8) * 255
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(sat, 8)
+    keep = np.zeros_like(sat)
+    box_h, box_w = sat.shape[:2]
+    kept = 0
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 40 or area > box_w * box_h * 0.62 or w > box_w * 0.98 or h > box_h * 0.98:
+            continue
+        keep[labels == index] = 255
+        kept += area
+    if kept < 60 or kept > box_w * box_h * 0.7:
+        return np.zeros_like(sat)
+    return keep
+
+
+def _sfx_word_mask(crop: np.ndarray, word: str) -> np.ndarray:
+    word = (word or "").upper()
+    if crop is None or crop.size == 0 or crop.ndim != 3:
+        return np.zeros((1, 1), np.uint8)
+    if word in {"UPSET", "ANXIOUS"}:
+        mask = _blue_sfx_mask(crop)
+        if int((mask > 0).sum()) >= 80:
+            gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+            near = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            outline = ((gray > 200) & (near > 0)).astype(np.uint8) * 255
+            return cv2.dilate(cv2.bitwise_or(mask, outline), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    if word in {"YELL"}:
+        mask = _warm_letter_cluster(crop)
+        if int((mask > 0).sum()) >= 80:
+            return mask
+    if word in {"EAGER"}:
+        mask = _eager_letter_mask(crop)
+        if int((mask > 0).sum()) >= 40:
+            return mask
+    if word in {"TREMBLE", "TIREMBLE", "SHAKE"}:
+        mask = _tremble_letter_mask(crop)
+        if int((mask > 0).sum()) >= 40:
+            return mask
+    return _sfx_letter_mask(crop)
+
+
+def _warm_letter_cluster(crop: np.ndarray) -> np.ndarray:
+    red = crop[:, :, 0].astype(np.int16)
+    blue = crop[:, :, 2].astype(np.int16)
+    mx = crop.max(axis=2).astype(np.int16)
+    mn = crop.min(axis=2).astype(np.int16)
+    sat = mx - mn
+    seed = ((red > blue + 28) & (red > 130) & (sat > 55)).astype(np.uint8) * 255
+    if int((seed > 0).sum()) < 80:
+        return np.zeros(crop.shape[:2], np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(seed, 8)
+    box_h, box_w = seed.shape
+    pieces = []
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 180 or area > box_w * box_h * 0.22 or w < 18 or h < 28 or h > 150:
+            continue
+        if x <= max(12, int(box_w * 0.18)) and (w >= 84 or h >= 120):
+            continue
+        pieces.append((index, x, y, w, h, area, y + h / 2))
+    if not pieces:
+        return np.zeros_like(seed)
+    pieces = [piece for piece in pieces if piece[3] <= 92 and piece[4] <= 128]
+    if not pieces:
+        return np.zeros_like(seed)
+    bodies = [piece for piece in pieces if piece[4] >= 70]
+    if len(bodies) < 2:
+        bodies = pieces
+    bodies.sort(key=lambda item: item[1] + item[3] / 2)
+    groups = [[bodies[0]]]
+    for piece in bodies[1:]:
+        prev = groups[-1][-1]
+        same_row = abs(piece[6] - prev[6]) <= 48
+        if same_row and piece[1] <= prev[1] + prev[3] + 36:
+            groups[-1].append(piece)
+        else:
+            groups.append([piece])
+    best = max(groups, key=lambda group: sum(item[5] for item in group))
+    bx1 = min(item[1] for item in best)
+    bx2 = max(item[1] + item[3] for item in best)
+    by1 = min(item[2] for item in best)
+    by2 = max(item[2] + item[4] for item in best)
+    used = {id(best)}
+    merged = True
+    while merged:
+        merged = False
+        for group in groups:
+            if id(group) in used:
+                continue
+            gx1 = min(item[1] for item in group)
+            gx2 = max(item[1] + item[3] for item in group)
+            gy1 = min(item[2] for item in group)
+            gy2 = max(item[2] + item[4] for item in group)
+            close_x = gx1 <= bx2 + 36 and gx2 >= bx1 - 36
+            close_y = gy1 <= by2 + 28 and gy2 >= by1 - 28
+            if close_x and close_y and gx1 >= bx1 - 90:
+                best.extend(group)
+                used.add(id(group))
+                bx1, bx2 = min(bx1, gx1), max(bx2, gx2)
+                by1, by2 = min(by1, gy1), max(by2, gy2)
+                merged = True
+    keep = np.zeros_like(seed)
+    for index, *_rest in best:
+        keep[labels == index] = 255
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    near = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    outline = ((gray > 175) & (near > 0)).astype(np.uint8) * 255
+    shadow = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 29)))
+    down = np.zeros_like(keep)
+    down[16:] = keep[:-16]
+    shadow = cv2.bitwise_or(shadow, cv2.dilate(down, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 17))))
+    warm = ((crop[:, :, 0].astype(np.int16) > crop[:, :, 2].astype(np.int16) + 12) & (crop[:, :, 0] > 100) & (shadow > 0)).astype(np.uint8) * 255
+    pale = ((gray > 168) & (shadow > 0) & (crop[:, :, 0].astype(np.int16) > crop[:, :, 2].astype(np.int16) + 6)).astype(np.uint8) * 255
+    return cv2.dilate(cv2.bitwise_or(cv2.bitwise_or(cv2.bitwise_or(keep, outline), warm), pale), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+
+def _eager_letter_mask(crop: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    sat = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16)
+    bright = ((gray > 188) & (sat < 48)).astype(np.uint8) * 255
+    dark = (gray < 100).astype(np.uint8) * 255
+    near_dark = cv2.dilate(dark, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    bright = cv2.bitwise_and(bright, near_dark)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(bright, 8)
+    keep = np.zeros_like(bright)
+    box_h, box_w = bright.shape
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 18 or area > 2200 or w > box_w * 0.42 or h > box_h * 0.55:
+            continue
+        if y <= 2 or y + h >= box_h - 2:
+            continue
+        if float((gray[labels == index] < 60).mean()) > 0.08:
+            continue
+        if y + h / 2 > box_h * 0.72:
+            continue
+        if w >= 36 and h <= 7:
+            continue
+        if float(sat[labels == index].mean()) > 36:
+            continue
+        if float(gray[labels == index].mean()) < 165:
+            continue
+        keep[labels == index] = 255
+    if int((keep > 0).sum()) < 40:
+        return np.zeros_like(bright)
+    near = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    outline = ((gray < 110) & (near > 0)).astype(np.uint8) * 255
+    letter_left = int(np.where(keep > 0)[1].min()) if np.any(keep) else 0
+    outline[:, :max(0, letter_left - 2)] = 0
+    near_core = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 0
+    outline[~near_core] = 0
+    outline[(gray < 55) & ~near_core] = 0
+    keep[gray < 55] = 0
+    mask = cv2.bitwise_or(keep, outline)
+    mask[gray < 48] = 0
+    return cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+
+def _tremble_letter_mask(crop: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    sat = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16)
+    bright = ((gray > 198) & (sat < 28)).astype(np.uint8) * 255
+    dark = (gray < 105).astype(np.uint8) * 255
+    near_dark = cv2.dilate(dark, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    letters = cv2.bitwise_and(bright, near_dark)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(letters, 8)
+    keep = np.zeros_like(letters)
+    pieces = []
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 70 or area > 700 or w < 16 or w > 68 or h < 26 or h > 78:
+            continue
+        if float(sat[labels == index].mean()) > 26:
+            continue
+        if float(gray[labels == index].mean()) < 210:
+            continue
+        pieces.append((index, x, y, w, h, area, y + h / 2))
+    if len(pieces) < 3:
+        return np.zeros_like(letters)
+    pieces.sort(key=lambda item: item[1])
+    groups = [[pieces[0]]]
+    for piece in pieces[1:]:
+        prev = groups[-1][-1]
+        if piece[1] <= prev[1] + prev[3] + 52 and abs(piece[6] - prev[6]) <= 64:
+            groups[-1].append(piece)
+        else:
+            groups.append([piece])
+    best = max(groups, key=lambda group: (len(group), sum(item[5] for item in group)))
+    if len(best) < 3:
+        return np.zeros_like(letters)
+    changed = True
+    while changed:
+        changed = False
+        bx1 = min(item[1] for item in best)
+        bx2 = max(item[1] + item[3] for item in best)
+        by = sum(item[6] for item in best) / len(best)
+        for piece in pieces:
+            if piece in best:
+                continue
+            close = piece[1] <= bx2 + 40 and piece[1] + piece[3] >= bx1 - 40
+            if close and abs(piece[6] - by) <= 70:
+                best.append(piece)
+                changed = True
+    for index, *_rest in best:
+        keep[labels == index] = 255
+    near = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    outline = ((gray < 110) & (near > 0) & (sat < 28)).astype(np.uint8) * 255
+    skin = ((sat > 28) & (gray > 120) & (gray < 230)).astype(np.uint8) * 255
+    outline[skin > 0] = 0
+    dark_line = (gray < 80).astype(np.uint8) * 255
+    panel = cv2.morphologyEx(dark_line, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (18, 1)))
+    panel = cv2.bitwise_or(panel, cv2.morphologyEx(dark_line, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 18))))
+    panel = cv2.dilate(panel, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    white_core = keep > 0
+    outline[panel > 0] = 0
+    keep[(panel > 0) & (gray < 170)] = 0
+    skin = ((sat > 18) & (gray > 85) & (gray < 235)).astype(np.uint8) * 255
+    near_skin = cv2.dilate(skin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    outline[(near_skin > 0) & ~white_core] = 0
+    keep[(near_skin > 0) & (gray < 200)] = 0
+    letters = cv2.bitwise_or(keep, outline)
+    closed = cv2.morphologyEx(letters, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(letters)
+    cv2.drawContours(filled, contours, -1, 255, -1)
+    filled[panel > 0] = 0
+    filled[(near_skin > 0) & (gray < 195) & (sat > 16)] = 0
+    skin_edge = ((sat > 16) & (gray > 90) & (gray < 230)).astype(np.uint8) * 255
+    filled[skin_edge > 0] = 0
+    return filled
+
+
+def _sfx_letter_mask(crop: np.ndarray) -> np.ndarray:
+    if crop is None or crop.size == 0 or crop.ndim != 3:
+        return np.zeros((1, 1), np.uint8)
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    blue = _blue_sfx_mask(crop)
+    warm = _warm_sfx_mask(crop)
+    blue_n = int((blue > 0).sum())
+    warm_n = int((warm > 0).sum())
+    if warm_n >= 80 and float(gray.mean()) < 170 and warm_n >= blue_n:
+        return warm
+    if blue_n >= 80:
+        return blue
+    color = _sfx_color_mask(crop)
+    if int((color > 0).sum()) >= 80:
+        mx = crop.max(axis=2).astype(np.int16)
+        mn = crop.min(axis=2).astype(np.int16)
+        sat = float((mx - mn)[color > 0].mean()) if np.any(color) else 0.0
+        if sat >= 40:
+            near = cv2.dilate(color, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            outlined = _outlined_sfx_mask(gray)
+            merged = cv2.bitwise_or(color, cv2.bitwise_and(outlined, near))
+            cleaned = _clean_sfx_mask(merged)
+            if int((cleaned > 0).sum()) >= int((color > 0).sum()) * 0.6 and int((cleaned > 0).sum()) <= crop.shape[0] * crop.shape[1] * 0.42:
+                return cv2.dilate(cleaned, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            if int((color > 0).sum()) <= crop.shape[0] * crop.shape[1] * 0.42:
+                return cv2.dilate(color, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    if float(gray.mean()) < 176:
+        bright = (gray > max(200, int(gray.mean()) + 42)).astype(np.uint8) * 255
+        dark = (gray < 90).astype(np.uint8) * 255
+        near_dark = cv2.dilate(dark, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        bright = cv2.bitwise_and(bright, near_dark)
+        cleaned = _clean_sfx_mask(bright, drop_large=True)
+        if int((cleaned > 0).sum()) >= 40:
+            return cv2.dilate(cleaned, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    outlined = _outlined_sfx_mask(gray)
+    if int((outlined > 0).sum()) >= 40:
+        return outlined
+    return _clean_sfx_mask(_sfx_ink_mask(crop))
+
+
+def _clean_sfx_mask(mask: np.ndarray, drop_large: bool = False) -> np.ndarray:
+    if mask is None or mask.size == 0:
+        return np.zeros((1, 1), np.uint8)
+    box_h, box_w = mask.shape[:2]
+    cleaned = mask.copy()
+    min_run = max(28, int(box_w * 0.42))
+    for y in range(box_h):
+        x = 0
+        while x < box_w:
+            if cleaned[y, x] == 0:
+                x += 1
+                continue
+            start = x
+            while x < box_w and cleaned[y, x] > 0:
+                x += 1
+            if x - start >= min_run:
+                cleaned[y, start:x] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, 8)
+    keep = np.zeros_like(cleaned)
+    kept = 0
+    limit = 0.42 if drop_large else 0.55
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 10 or area > box_w * box_h * max(limit, 0.72):
+            continue
+        if w > box_w * 0.96 and h < 12:
+            continue
+        if drop_large and (w > box_w * 0.7 or h > box_h * 0.7):
+            continue
+        touches = x <= 1 or y <= 1 or x + w >= box_w - 1 or y + h >= box_h - 1
+        if touches and area < box_w * box_h * 0.08:
+            continue
+        keep[labels == index] = 255
+        kept += area
+    if kept < 24:
+        return np.zeros_like(cleaned)
+    return keep
+
+
+def _warm_sfx_mask(crop: np.ndarray) -> np.ndarray:
+    if crop is None or crop.size == 0 or crop.ndim != 3:
+        return np.zeros((1, 1), np.uint8)
+    red = crop[:, :, 0].astype(np.int16)
+    blue = crop[:, :, 2].astype(np.int16)
+    mx = crop.max(axis=2).astype(np.int16)
+    mn = crop.min(axis=2).astype(np.int16)
+    seed = ((red > blue + 28) & (red > 120) & ((mx - mn) > 36)).astype(np.uint8) * 255
+    if int((seed > 0).sum()) < 80:
+        return np.zeros(crop.shape[:2], np.uint8)
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    near = cv2.dilate(seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    outline = ((gray > 185) & (near > 0)).astype(np.uint8) * 255
+    letters = cv2.bitwise_or(seed, outline)
+    letters = cv2.morphologyEx(letters, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(letters, 8)
+    keep = np.zeros_like(letters)
+    box_h, box_w = letters.shape
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 40 or area > box_w * box_h * 0.45:
+            continue
+        if w > box_w * 0.96 and h < 18:
+            continue
+        keep[labels == index] = 255
+    kept = int((keep > 0).sum())
+    if kept < 80 or kept > box_w * box_h * 0.5:
+        return np.zeros_like(letters)
+    return keep
+
+
+def _blue_sfx_mask(crop: np.ndarray) -> np.ndarray:
+    if crop is None or crop.size == 0 or crop.ndim != 3:
+        return np.zeros((1, 1), np.uint8)
+    red = crop[:, :, 0].astype(np.int16)
+    green = crop[:, :, 1].astype(np.int16)
+    blue = crop[:, :, 2].astype(np.int16)
+    mx = crop.max(axis=2).astype(np.int16)
+    mn = crop.min(axis=2).astype(np.int16)
+    seed = ((blue > red + 18) & (blue > green + 6) & ((mx - mn) > 28) & (mx > 60)).astype(np.uint8) * 255
+    seed_count = int((seed > 0).sum())
+    if seed_count < 80 or seed_count > crop.shape[0] * crop.shape[1] * 0.28:
+        return np.zeros(crop.shape[:2], np.uint8)
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    near = cv2.dilate(seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    outline = ((gray > 175) & (near > 0)).astype(np.uint8) * 255
+    body = ((gray < 170) & (near > 0) & (blue > red + 10) & (blue > green + 2)).astype(np.uint8) * 255
+    letters = cv2.bitwise_or(seed, cv2.bitwise_or(outline, body))
+    letters = cv2.morphologyEx(letters, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(letters, 8)
+    keep = np.zeros_like(letters)
+    box_h, box_w = letters.shape
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 18 or area > box_w * box_h * 0.42:
+            continue
+        if w > box_w * 0.92 or h > box_h * 0.92:
+            continue
+        keep[labels == index] = 255
+    kept = int((keep > 0).sum())
+    if kept < 80 or kept > box_w * box_h * 0.45:
+        return np.zeros_like(letters)
+    if float((blue - red)[keep > 0].mean()) < 12:
+        return np.zeros_like(letters)
+    ys, xs = np.where(keep > 0)
+    if int(xs.max() - xs.min()) < box_w * 0.42 or int(ys.max() - ys.min()) < box_h * 0.28:
+        return np.zeros_like(letters)
+    return cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+
+def _outlined_sfx_mask(gray: np.ndarray) -> np.ndarray:
+    box_h, box_w = gray.shape[:2]
+    dark = (gray < 145).astype(np.uint8) * 255
+    horiz = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (55, 1)))
+    vert = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 55)))
+    letters = dark.copy()
+    letters[(horiz > 0) | (vert > 0)] = 0
+    filled = cv2.morphologyEx(letters, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    opened = cv2.morphologyEx(filled, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(opened, 8)
+    keep = np.zeros_like(opened)
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 80 or w > box_w * 0.92 or h > box_h * 0.92:
+            continue
+        if w > box_w * 0.7 and h < 16:
+            continue
+        keep[labels == index] = 255
+    if int((keep > 0).sum()) < 40:
+        return np.zeros_like(dark)
+    near = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    mask = cv2.bitwise_and(letters, near)
+    return cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+
+
+def _bubble_outline_mask(gray: np.ndarray) -> np.ndarray:
+    dark = (gray < 110).astype(np.uint8)
+    light = (gray > 205).astype(np.float32)
+    light_frac = cv2.boxFilter(light, -1, (11, 11))
+    near_light = cv2.dilate((gray > 205).astype(np.uint8), np.ones((5, 5), np.uint8))
+    outside = (light_frac < 0.42).astype(np.uint8)
+    near_outside = cv2.dilate(outside, np.ones((9, 9), np.uint8))
+    outline = ((dark > 0) & (near_light > 0) & (near_outside > 0) & (light_frac < 0.78)).astype(np.uint8) * 255
+    return outline
+
+
+def _sfx_claimed(blocks: List[TextBlock], x1: int, y1: int, x2: int, y2: int) -> bool:
+    area = max(1, (x2 - x1) * (y2 - y1))
+    for block in blocks:
+        bx1, by1, bx2, by2 = [int(v) for v in block.xyxy]
+        ix1, iy1 = max(x1, bx1), max(y1, by1)
+        ix2, iy2 = min(x2, bx2), min(y2, by2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        overlap = (ix2 - ix1) * (iy2 - iy1) / area
+        block_area = max(1, (bx2 - bx1) * (by2 - by1))
+        if block_area > area * 1.8:
+            continue
+        if overlap >= 0.28:
+            return True
+    return False
+
+
+def _sfx_letters(block: TextBlock) -> str:
+    from ballontranslator.utils.translation_polish import _SFX
+    letters = re.sub(r"[^A-Za-z]", "", block.get_text() or "").upper()
+    return letters if letters in _SFX else ""
+
+
+def _rebuild_sfx_background(original: np.ndarray, inpainted: np.ndarray, blocks: List[TextBlock]) -> np.ndarray:
+    if original is None or inpainted is None or not blocks:
+        return inpainted
+    result = inpainted.copy()
+    im_h, im_w = original.shape[:2]
+    for block in blocks:
+        word = _sfx_letters(block)
+        if word not in {"YELL", "UPSET", "EAGER", "TREMBLE", "TIREMBLE", "SHAKE"}:
+            continue
+        x1, y1, x2, y2 = [int(v) for v in block.xyxy]
+        pad = 18
+        x1, y1 = max(0, x1 - pad), max(0, y1 - pad)
+        x2, y2 = min(im_w, x2 + pad), min(im_h, y2 + pad)
+        crop = original[y1:y2, x1:x2]
+        if crop.size == 0 or crop.ndim != 3:
+            continue
+        letters = _sfx_word_mask(crop, word)
+        if int((letters > 0).sum()) < 24:
+            continue
+        letters = cv2.dilate(letters, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        if word not in {"EAGER", "TREMBLE", "TIREMBLE", "SHAKE"}:
+            letters = _protect_sfx_art(crop, letters, word)
+        if int((letters > 0).sum()) < 24:
+            continue
+        if word in {"EAGER", "TREMBLE", "TIREMBLE", "SHAKE"}:
+            filled = _fill_masked_from_neighbors(crop, letters)
+        else:
+            bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
+            filled = cv2.inpaint(bgr, letters, 7, cv2.INPAINT_TELEA)
+            filled = cv2.cvtColor(filled, cv2.COLOR_BGR2RGB)
+        current = result[y1:y2, x1:x2]
+        current[letters > 0] = filled[letters > 0]
+        untouched = letters == 0
+        already_clean = np.abs(current.astype(np.int16) - crop.astype(np.int16)).sum(axis=2) > 36
+        current[untouched & ~already_clean] = crop[untouched & ~already_clean]
+        if word in {"TREMBLE", "TIREMBLE", "SHAKE", "EAGER"}:
+            gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+            dark = (gray < 75).astype(np.uint8) * 255
+            lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (18, 1)))
+            lines = cv2.bitwise_or(lines, cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 18))))
+            current[lines > 0] = crop[lines > 0]
+            if word != "EAGER":
+                sat = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16)
+                skin = (sat > 20) & (gray > 100) & (gray < 230) & (letters == 0)
+                current[skin] = crop[skin]
+        result[y1:y2, x1:x2] = current
+    return result
+
+
+def _fill_masked_from_neighbors(crop: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    filled = crop.copy()
+    known = mask == 0
+    if not np.any(known) or not np.any(mask):
+        return filled
+    weight = known.astype(np.float32)
+    for channel in range(crop.shape[2]):
+        values = crop[:, :, channel].astype(np.float32) * weight
+        for radius in (9, 17, 29):
+            blurred = cv2.blur(values, (radius, radius))
+            cover = cv2.blur(weight, (radius, radius))
+            usable = (mask > 0) & (cover > 0.08)
+            filled[:, :, channel][usable] = np.clip(blurred[usable] / cover[usable], 0, 255).astype(np.uint8)
+            values = filled[:, :, channel].astype(np.float32) * np.maximum(weight, usable.astype(np.float32))
+            weight = np.maximum(weight, usable.astype(np.float32))
+    return filled
+
+
+def _fill_masked_from_sides(crop: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    filled = crop.copy()
+    height, width = mask.shape[:2]
+    for y in range(height):
+        x = 0
+        while x < width:
+            if mask[y, x] == 0:
+                x += 1
+                continue
+            start = x
+            while x < width and mask[y, x] > 0:
+                x += 1
+            left = start - 1
+            right = x
+            if left >= 0 and right < width:
+                left_color = crop[y, left].astype(np.int16)
+                right_color = crop[y, right].astype(np.int16)
+                for xx in range(start, x):
+                    filled[y, xx] = left_color if (xx - left) <= (right - xx) else right_color
+            elif left >= 0:
+                filled[y, start:x] = crop[y, left]
+            elif right < width:
+                filled[y, start:x] = crop[y, right]
+    return filled
+
+
+def _erase_sfx_remnants(original: np.ndarray, inpainted: np.ndarray, blocks: List[TextBlock]) -> np.ndarray:
+    if original is None or inpainted is None or not blocks:
+        return inpainted
+    result = inpainted.copy()
+    im_h, im_w = original.shape[:2]
+    gray_o = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    for block in blocks:
+        if not _sfx_letters(block):
+            continue
+        x1, y1, x2, y2 = [int(v) for v in block.xyxy]
+        pad = 22 if _sfx_letters(block) in {"YELL", "EAGER", "TREMBLE", "TIREMBLE"} else 8
+        x1, y1 = max(0, x1 - pad), max(0, y1 - pad)
+        x2, y2 = min(im_w, x2 + pad), min(im_h, y2 + pad)
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            continue
+        crop_o = original[y1:y2, x1:x2]
+        crop_i = result[y1:y2, x1:x2]
+        if crop_o.size == 0 or crop_o.ndim != 3:
+            continue
+        letters = _sfx_word_mask(crop_o, _sfx_letters(block))
+        if int((letters > 0).sum()) < 20:
+            continue
+        gray_i = cv2.cvtColor(crop_i, cv2.COLOR_RGB2GRAY) if crop_i.ndim == 3 else crop_i
+        gray_o = cv2.cvtColor(crop_o, cv2.COLOR_RGB2GRAY) if crop_o.ndim == 3 else crop_o
+        same = np.abs(gray_i.astype(np.int16) - gray_o.astype(np.int16)) < 36
+        leftover = ((letters > 0) & same).astype(np.uint8) * 255
+        grow = 3 if _sfx_letters(block) in {"YELL", "EAGER", "TREMBLE", "TIREMBLE"} else 9
+        leftover = cv2.dilate(leftover, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow, grow)))
+        leftover = cv2.bitwise_or(leftover, letters)
+        if crop_i.ndim == 3:
+            local = cv2.medianBlur(gray_i, 11)
+            pale = ((letters > 0) & (gray_i > 168) & (gray_i.astype(np.int16) > local.astype(np.int16) + 10)).astype(np.uint8) * 255
+            leftover = cv2.bitwise_or(leftover, pale)
+        leftover = _protect_sfx_art(crop_o, leftover, _sfx_letters(block))
+        if int((leftover > 0).sum()) < 16:
+            continue
+        if float((gray_o > 200).mean()) >= 0.55:
+            crop_i[leftover > 0] = (255, 255, 255)
+            result[y1:y2, x1:x2] = crop_i
+            continue
+        bgr = cv2.cvtColor(crop_i, cv2.COLOR_RGB2BGR) if crop_i.ndim == 3 else crop_i
+        filled = cv2.inpaint(bgr, leftover, 11, cv2.INPAINT_NS)
+        if filled.ndim == 3:
+            filled = cv2.cvtColor(filled, cv2.COLOR_BGR2RGB)
+        gray_f = cv2.cvtColor(filled, cv2.COLOR_RGB2GRAY) if filled.ndim == 3 else filled
+        local = cv2.medianBlur(gray_f, 9)
+        ghost = ((letters > 0) & (np.abs(gray_f.astype(np.int16) - local.astype(np.int16)) > 22)).astype(np.uint8) * 255
+        still_warm = np.zeros(letters.shape, np.uint8)
+        if crop_o.ndim == 3 and filled.ndim == 3:
+            warm = (crop_o[:, :, 0].astype(np.int16) > crop_o[:, :, 2].astype(np.int16) + 24) & (crop_o[:, :, 0] > 120)
+            close = np.abs(filled.astype(np.int16) - crop_o.astype(np.int16)).sum(axis=2) < 48
+            still_warm = ((letters > 0) & warm & close).astype(np.uint8) * 255
+        ghost = cv2.bitwise_or(ghost, still_warm)
+        if int((ghost > 0).sum()) >= 12:
+            ghost = cv2.dilate(ghost, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            ghost[letters == 0] = 0
+            ghost = _protect_sfx_art(crop_o, ghost, _sfx_letters(block))
+            bgr = cv2.cvtColor(filled, cv2.COLOR_RGB2BGR) if filled.ndim == 3 else filled
+            filled = cv2.inpaint(bgr, ghost, 9, cv2.INPAINT_NS)
+            if filled.ndim == 3:
+                filled = cv2.cvtColor(filled, cv2.COLOR_BGR2RGB)
+        result[y1:y2, x1:x2] = filled
+        _restore_sfx_art(crop_o, result[y1:y2, x1:x2], letters)
+    return result
+
+
+def _protect_sfx_art(crop: np.ndarray, mask: np.ndarray, word: str) -> np.ndarray:
+    if crop is None or mask is None or crop.size == 0 or mask.size == 0:
+        return mask
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.ndim == 3 else crop
+    protected = mask.copy()
+    word = (word or "").upper()
+    if word in {"EAGER"}:
+        protected[gray < 48] = 0
+    if word in {"TREMBLE", "TIREMBLE", "SHAKE"}:
+        sat = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16) if crop.ndim == 3 else np.zeros_like(gray)
+        dark_line = (gray < 80).astype(np.uint8) * 255
+        panel = cv2.morphologyEx(dark_line, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (16, 1)))
+        panel = cv2.bitwise_or(panel, cv2.morphologyEx(dark_line, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 16))))
+        panel = cv2.dilate(panel, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        protected[(panel > 0) & (gray < 175)] = 0
+        core = cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        skin = (sat > 14) & (gray > 70) & (gray < 240)
+        protected[skin & (gray < 190) & (core == 0)] = 0
+    return protected
+
+
+def _restore_sfx_art(original_crop: np.ndarray, current_crop: np.ndarray, letter_mask=None) -> None:
+    if original_crop is None or current_crop is None or original_crop.shape != current_crop.shape:
+        return
+    gray = cv2.cvtColor(original_crop, cv2.COLOR_RGB2GRAY) if original_crop.ndim == 3 else original_crop
+    sat = original_crop.max(axis=2).astype(np.int16) - original_crop.min(axis=2).astype(np.int16) if original_crop.ndim == 3 else np.zeros_like(gray)
+    blocked = np.zeros(gray.shape, dtype=bool)
+    if letter_mask is not None and getattr(letter_mask, "shape", None) == gray.shape:
+        blocked = cv2.dilate((letter_mask > 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+    skin = (sat > 28) & (gray > 80) & (gray < 235) & ~blocked
+    current_crop[skin] = original_crop[skin]
+    dark = (gray < 75).astype(np.uint8) * 255
+    lines = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (16, 1)))
+    lines = cv2.bitwise_or(lines, cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 16))))
+    lines = cv2.dilate(lines, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    lines[blocked] = 0
+    current_crop[lines > 0] = original_crop[lines > 0]
+    if letter_mask is not None and getattr(letter_mask, "shape", None) == gray.shape:
+        current_crop[~blocked] = original_crop[~blocked]
+
+
+def _erase_empty_letter_marks(original: np.ndarray, inpainted: np.ndarray, blocks: List[TextBlock]) -> np.ndarray:
+    if original is None or inpainted is None or not blocks:
+        return inpainted
+    result = inpainted.copy()
+    gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY) if original.ndim == 3 else original
+    im_h, im_w = gray.shape[:2]
+    for blk in blocks:
+        if (blk.translation or "").strip():
+            continue
+        letters = "".join(ch for ch in (blk.get_text() or "") if ch.isalpha())
+        if len(letters) > 2:
+            continue
+        x1, y1, x2, y2 = [int(v) for v in blk.xyxy]
+        if (x2 - x1) * (y2 - y1) > 6000 or x2 - x1 > 90 or y2 - y1 > 80:
+            continue
+        x1, y1 = max(0, x1 - 4), max(0, y1 - 4)
+        x2, y2 = min(im_w, x2 + 4), min(im_h, y2 + 4)
+        region = gray[y1:y2, x1:x2]
+        if region.size == 0 or float((region > 175).mean()) < 0.45:
+            continue
+        crop = original[y1:y2, x1:x2]
+        sat = crop.max(axis=2).astype(np.int16) - crop.min(axis=2).astype(np.int16) if crop.ndim == 3 else np.zeros_like(region)
+        skin = (sat > 24) & (region > 70) & (region < 235)
+        near_skin = cv2.dilate(skin.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))) > 0
+        median = cv2.medianBlur(region, 11)
+        delta = median.astype(np.int16) - region.astype(np.int16)
+        light = cv2.boxFilter((region > 175).astype(np.float32), -1, (9, 9))
+        marks = ((delta > 16) & (region < 188) & (region > 60) & (sat < 36) & (light > 0.34) & ~near_skin).astype(np.uint8) * 255
+        marks = cv2.morphologyEx(marks, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(marks, 8)
+        drop = np.zeros_like(marks)
+        for index in range(1, count):
+            x, y, w, h, area = [int(v) for v in stats[index]]
+            if area < 10 or area > 500 or w > 36 or h > 46:
+                continue
+            if (w >= 22 and h <= 5) or (h >= 22 and w <= 5):
+                continue
+            component = labels == index
+            if float(near_skin[component].mean()) > 0.25:
+                continue
+            drop[component] = 255
+        if int((drop > 0).sum()) < 8:
+            continue
+        drop = cv2.dilate(drop, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        current = result[y1:y2, x1:x2]
+        if float((region > 200).mean()) >= 0.55:
+            current[drop > 0] = (255, 255, 255)
+        else:
+            bgr = cv2.cvtColor(current, cv2.COLOR_RGB2BGR) if current.ndim == 3 else current
+            filled = cv2.inpaint(bgr, drop, 3, cv2.INPAINT_TELEA)
+            if filled.ndim == 3:
+                filled = cv2.cvtColor(filled, cv2.COLOR_BGR2RGB)
+            current[:] = filled
+        result[y1:y2, x1:x2] = current
+    return result
+
+
+def _missed_sfx_boxes(img: np.ndarray, blocks: List[TextBlock]) -> list[tuple[int, int, int, int]]:
+    if img is None or img.ndim != 3:
+        return []
+    im_h, im_w = img.shape[:2]
+    mx = img.max(axis=2).astype(np.int16)
+    mn = img.min(axis=2).astype(np.int16)
+    sat = (((mx - mn) > 42) & (mx > 80)).astype(np.uint8) * 255
+    sat = cv2.morphologyEx(sat, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(sat, 8)
+    boxes = []
+    for index in range(1, count):
+        x, y, w, h, area = [int(v) for v in stats[index]]
+        if area < 700 or w < 42 or h < 28 or w > 420 or h > 240:
+            continue
+        x1, y1 = max(0, x - 10), max(0, y - 10)
+        x2, y2 = min(im_w, x + w + 10), min(im_h, y + h + 10)
+        if _sfx_claimed(blocks, x1, y1, x2, y2):
+            continue
+        boxes.append((x1, y1, x2, y2))
+    return boxes
+
+
+def _box_covered(blocks: List[TextBlock], x1: int, y1: int, x2: int, y2: int) -> bool:
+    area = max(1, (x2 - x1) * (y2 - y1))
+    for block in blocks:
+        bx1, by1, bx2, by2 = [int(v) for v in block.xyxy]
+        ix1, iy1 = max(x1, bx1), max(y1, by1)
+        ix2, iy2 = min(x2, bx2), min(y2, by2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        if (ix2 - ix1) * (iy2 - iy1) / area >= 0.28:
+            return True
+    return False
+
+
+def _paint_sfx_mask(img: np.ndarray, mask, block: TextBlock):
+    if img is None:
+        return mask
+    im_h, im_w = img.shape[:2]
+    if mask is None:
+        mask = np.zeros((im_h, im_w), np.uint8)
+    x1, y1, x2, y2 = [int(v) for v in block.xyxy]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(im_w, x2), min(im_h, y2)
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return mask
+    ink = _sfx_word_mask(crop, _sfx_letters(block))
+    if int((ink > 0).sum()) < 24:
+        ink = _sfx_color_mask(crop)
+        if int((ink > 0).sum()) < 24:
+            ink = _sfx_ink_mask(crop)
+    if int((ink > 0).sum()) < 24:
+        return mask
+    grow = 3 if _sfx_letters(block) in {"TREMBLE", "TIREMBLE", "EAGER"} else 5
+    ink = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (grow, grow)))
+    ink = _protect_sfx_art(crop, ink, _sfx_letters(block))
+    region = mask[y1:y2, x1:x2]
+    region[:] = 0
+    region[ink > 0] = 255
+    mask[y1:y2, x1:x2] = region
+    return mask
+
